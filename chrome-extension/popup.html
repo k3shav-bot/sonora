@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>SONORA Bridge</title>
+    <style>
+      body {
+        width: 310px;
+        margin: 0;
+        padding: 14px;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #0b0a10;
+        color: #f3e6ca;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 1px solid rgba(238, 208, 145, 0.2);
+        padding-bottom: 8px;
+        margin-bottom: 10px;
+      }
+      .brand h1 {
+        font-size: 14px;
+        letter-spacing: 0.14em;
+        margin: 0;
+        color: #f7df9d;
+      }
+      .badge {
+        font-size: 10px;
+        font-family: monospace;
+        padding: 2px 6px;
+        border-radius: 5px;
+        background: rgba(212, 175, 101, 0.16);
+        border: 1px solid rgba(238, 208, 145, 0.35);
+        color: #eed091;
+      }
+      .desc {
+        font-size: 11px;
+        line-height: 1.45;
+        color: #b7aa92;
+        margin: 0 0 12px;
+      }
+      .status {
+        font-size: 11px;
+        font-family: monospace;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        margin-bottom: 10px;
+        word-break: break-word;
+      }
+      label.row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+        color: #d6c9b1;
+        margin-bottom: 12px;
+        cursor: pointer;
+      }
+      button {
+        width: 100%;
+        padding: 9px 12px;
+        border-radius: 9px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        border: 1px solid rgba(238, 208, 145, 0.55);
+        background: linear-gradient(135deg, #e7c985, #be9244);
+        color: #0b0a10;
+      }
+      button.stop {
+        background: rgba(232, 122, 72, 0.2);
+        border-color: rgba(232, 122, 72, 0.55);
+        color: #ffd0b8;
+      }
+      .note {
+        margin-top: 10px;
+        font-size: 10px;
+        color: #8f836f;
+        line-height: 1.4;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="brand">
+      <h1>SONORA</h1>
+      <span class="badge">MV3 BRIDGE</span>
+    </div>
+    <p class="desc">
+      Capture audio from the active YouTube Music or streaming tab with duplicate-audio muting enabled.
+    </p>
+    <div id="status" class="status">Idle — click below on your music tab.</div>
+    <label class="row">
+      <span>Local monitor passthrough</span>
+      <input id="monitorToggle" type="checkbox" />
+    </label>
+    <button id="toggleBtn" type="button">Capture Active Tab Audio</button>
+    <p class="note">
+      Requires explicit click activation. Automatically mutes the source tab to prevent echo. Does not bypass DRM or download streams.
+    </p>
+    <script src="popup.js"></script>
+  </body>
+</html>

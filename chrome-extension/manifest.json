@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "SONORA Tab Audio Bridge",
+  "version": "1.0.0",
+  "description": "One-click explicit tab audio capture bridge for YouTube Music and browser audio into SONORA Acoustic Reality Engine (SARE 1.0). No DRM bypass or downloading.",
+  "permissions": ["tabCapture", "activeTab", "offscreen", "tabs"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SONORA Tab Audio Bridge"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "Sonora",
+  "description": "Real-time AI music enhancer with live input processing, adaptive noise reduction, and harmonic audio upscaling.",
+  "requestFramePermissions": [
+    "microphone",
+    "display-capture"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
