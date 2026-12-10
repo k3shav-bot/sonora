@@ -250,6 +250,215 @@ Band Energies (dB): Sub ${snapshot.bandEnergiesDb.sub.toFixed(1)}, Low ${snapsho
   });
 
   // ---------------------------------------------------------------------------
+  // SONORA Acoustic Intelligence (SAI) — Semantic AI Director
+  // Invoked ONLY on explicit user sound-objective requests (never polled during playback).
+  // Does not upload raw audio or microphone streams.
+  // ---------------------------------------------------------------------------
+  app.post('/api/sai/director', async (req, res) => {
+    try {
+      const body = req.body as {
+        objective?: string;
+        enabledSpeakerIds?: string[];
+        disabledSpeakerIds?: string[];
+        lockedSpeakerIds?: string[];
+        globalLocks?: Record<string, boolean>;
+        currentSummary?: Record<string, unknown>;
+        soundDna?: Record<string, unknown>;
+        ratedHistory?: Array<{ objective: string; rating: string }>;
+        spectralMetrics?: Record<string, unknown> | null;
+      };
+
+      const objective = typeof body.objective === 'string' ? body.objective.trim() : '';
+      if (!objective) {
+        return res.status(400).json({ error: 'Please describe your desired sound objective.' });
+      }
+      if (objective.length > 600) {
+        return res.status(400).json({ error: 'Sound objective must be under 600 characters.' });
+      }
+
+      const ai = createGeminiClient();
+
+      const systemInstruction = `You are the Semantic AI Acoustic Director inside SONORA AI Acoustic Command Center (SONORA Acoustic Intelligence / SAI).
+Translate the user's natural-language sound description into a balanced, physically coherent DSP configuration for a 16-speaker virtual cinema engine (SARE 2.0) powered by stereo upmixing (never call stereo upmixing native discrete multichannel audio, and never claim Dolby/DTS/IMAX certification).
+
+Hard rules:
+1. NEVER re-enable speakers listed under disabledSpeakerIds.
+2. NEVER propose edits to speakers listed under lockedSpeakerIds or global locked domains.
+3. NEVER enable creative oscillators/synths (fmCreative, additiveCreative, granularCreative). Only coordinate enhancement modules: subharmonic, harmonicExciter, transient, psychoBass, spatialAmbience, stereoDecorrelation.
+4. Coordinate competing goals instead of maximizing every knob:
+   - If the user asks for deep bass AND clear vocals, trim upper-bass masking (eqWarmthCutDb between -1.0 and -3.0 dB) and keep vocalStability >= 72.
+   - Avoid washed-out reverb; keep reverbMix <= 0.45 for music unless an expansive arena/hall is explicitly requested (still <= 0.60).
+   - Keep master headroom conservative (masterTrimDb between -4.5 and 1.0 dB, limiterCeilingDb <= -0.8 dB).
+   - If the user asks to use specific speaker groups (e.g., "only front and overhead speakers"), populate speakerFocusGroups accordingly and attenuate non-selected permitted groups gently (or mute them if explicitly requested).
+5. Explain your decisions in simple, plain, honest engineering language (2-4 short sentences in explanation[]). NEVER invent confidence percentages or acoustic quality scores.
+
+Valid SpeakerIds: FL, FC, FR, SL1, SR1, SL2, SR2, SL3, SR3, RL, RR, OH_FL, OH_FR, OH_RL, OH_RR, LFE.
+Valid SpeakerGroups: front, side, rear, overhead, lfe.
+Valid Enhancement SynthIds: subharmonic, harmonicExciter, transient, psychoBass, spatialAmbience, stereoDecorrelation.`;
+
+      const contextPayload = {
+        objective,
+        enabledSpeakerIds: Array.isArray(body.enabledSpeakerIds) ? body.enabledSpeakerIds.slice(0, 16) : [],
+        disabledSpeakerIds: Array.isArray(body.disabledSpeakerIds) ? body.disabledSpeakerIds.slice(0, 16) : [],
+        lockedSpeakerIds: Array.isArray(body.lockedSpeakerIds) ? body.lockedSpeakerIds.slice(0, 16) : [],
+        globalLocks: body.globalLocks ?? {},
+        currentSummary: body.currentSummary ?? {},
+        soundDnaPreferences: body.soundDna ?? {},
+        recentRatings: Array.isArray(body.ratedHistory) ? body.ratedHistory.slice(0, 8) : [],
+        optionalNumericSpectralMetrics: body.spectralMetrics ?? null,
+      };
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Generate a validated, conflict-free SONORA Acoustic Intelligence configuration for this request:\n${JSON.stringify(contextPayload)}`,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING, description: 'Short 2-5 word profile title.' },
+              summary: { type: Type.STRING, description: '1-2 sentence plain-language summary of what changed.' },
+              explanation: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '2-4 concise engineering explanations of how goals were balanced.',
+              },
+              spatial: {
+                type: Type.OBJECT,
+                properties: {
+                  upmixWidth: { type: Type.NUMBER, description: '0 to 100 %' },
+                  externalization: { type: Type.NUMBER, description: '0 to 100 %' },
+                  vocalStability: { type: Type.NUMBER, description: '20 to 100 %' },
+                  reverbMix: { type: Type.NUMBER, description: '0 to 0.60' },
+                  reverbTimeSec: { type: Type.NUMBER, description: '0.2 to 3.6 s' },
+                  reflectionStrength: { type: Type.NUMBER, description: '0 to 0.85' },
+                  subwooferCrossoverHz: { type: Type.NUMBER, description: '55 to 140 Hz' },
+                  lfeGainDb: { type: Type.NUMBER, description: '-9 to +6 dB' },
+                  masterTrimDb: { type: Type.NUMBER, description: '-6 to +1.5 dB' },
+                },
+                required: [
+                  'upmixWidth',
+                  'externalization',
+                  'vocalStability',
+                  'reverbMix',
+                  'reverbTimeSec',
+                  'reflectionStrength',
+                  'subwooferCrossoverHz',
+                  'lfeGainDb',
+                  'masterTrimDb',
+                ],
+              },
+              bass: {
+                type: Type.OBJECT,
+                properties: {
+                  subGainDb: { type: Type.NUMBER, description: '20-45 Hz: -6 to +7 dB' },
+                  impactGainDb: { type: Type.NUMBER, description: '45-80 Hz: -6 to +6.5 dB' },
+                  punchGainDb: { type: Type.NUMBER, description: '80-150 Hz: -6 to +5 dB' },
+                  harmonicDrive: { type: Type.NUMBER, description: '0 to 68 %' },
+                },
+                required: ['subGainDb', 'impactGainDb', 'punchGainDb', 'harmonicDrive'],
+              },
+              dsp: {
+                type: Type.OBJECT,
+                properties: {
+                  vocalEnhance: { type: Type.NUMBER, description: '-30 to +65 %' },
+                  clarityAmount: { type: Type.NUMBER, description: '0 to 72 %' },
+                  airBoostDb: { type: Type.NUMBER, description: '0 to 5.5 dB' },
+                  exciterDrive: { type: Type.NUMBER, description: '0 to 55 %' },
+                  subHarmonic: { type: Type.NUMBER, description: '0 to 55 %' },
+                  outputGainDb: { type: Type.NUMBER, description: '-4 to +2 dB' },
+                  limiterCeilingDb: { type: Type.NUMBER, description: '-2.5 to -0.6 dB' },
+                  eqWarmthCutDb: { type: Type.NUMBER, description: '-3.5 to 0 dB upper-bass unmasking' },
+                },
+                required: [
+                  'vocalEnhance',
+                  'clarityAmount',
+                  'airBoostDb',
+                  'exciterDrive',
+                  'subHarmonic',
+                  'outputGainDb',
+                  'limiterCeilingDb',
+                ],
+              },
+              speakerFocusGroups: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.STRING,
+                  enum: ['front', 'side', 'rear', 'overhead', 'lfe'],
+                },
+              },
+              speakerPatches: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: {
+                      type: Type.STRING,
+                      enum: [
+                        'FL', 'FC', 'FR',
+                        'SL1', 'SR1', 'SL2', 'SR2', 'SL3', 'SR3',
+                        'RL', 'RR',
+                        'OH_FL', 'OH_FR', 'OH_RL', 'OH_RR',
+                        'LFE',
+                      ],
+                    },
+                    gainDb: { type: Type.NUMBER },
+                    delayMs: { type: Type.NUMBER },
+                    crossoverHz: { type: Type.NUMBER },
+                    mute: { type: Type.BOOLEAN },
+                  },
+                  required: ['id'],
+                },
+              },
+              synthPatches: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: {
+                      type: Type.STRING,
+                      enum: [
+                        'subharmonic',
+                        'harmonicExciter',
+                        'transient',
+                        'psychoBass',
+                        'spatialAmbience',
+                        'stereoDecorrelation',
+                      ],
+                    },
+                    enabled: { type: Type.BOOLEAN },
+                    intensity: { type: Type.NUMBER, description: '0 to 100 percent integer (e.g. 35 means 35%, NOT 0.35)' },
+                    dryWet: { type: Type.NUMBER, description: '0 to 100 percent integer (e.g. 25 means 25%, NOT 0.25)' },
+                    outputGainDb: { type: Type.NUMBER, description: '-10 to +3 dB' },
+                  },
+                  required: ['id', 'enabled'],
+                },
+              },
+              useAutoRouting: { type: Type.BOOLEAN },
+            },
+            required: ['title', 'summary', 'explanation', 'spatial', 'bass', 'dsp'],
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        return res.status(502).json({ error: 'Gemini returned an empty configuration response.' });
+      }
+      const parsed = JSON.parse(rawText);
+      res.json(parsed);
+    } catch (err: unknown) {
+      const error = err as { status?: number; message?: string };
+      console.error('SAI Director error:', error);
+      const status = typeof error?.status === 'number' && error.status >= 400 ? error.status : 500;
+      const message = error?.message || 'Failed to generate acoustic configuration with Gemini.';
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
   // Direct Music Streaming: Official Audius Open API + Allowlisted Hi-Res Radio
   // Strictly validates IDs, schemes, redirects, and blocks private/metadata IPs.
   // ---------------------------------------------------------------------------

@@ -17,6 +17,7 @@ import {
   Dices,
 } from 'lucide-react';
 import { SonoraDSPEngine } from '../audio/dspEngine';
+import { PerformanceTierState } from '../audio/streamLock';
 import {
   findVisualizerById,
   getVisualizerLibrary,
@@ -93,6 +94,7 @@ interface MilkdropVisualizerProps {
   onNextTrack?: () => void;
   onSyncVisualToSong: () => void;
   compact?: boolean;
+  perfTier?: PerformanceTierState;
 }
 
 export function MilkdropVisualizer({
@@ -111,6 +113,7 @@ export function MilkdropVisualizer({
   onNextTrack,
   onSyncVisualToSong,
   compact = false,
+  perfTier,
 }: MilkdropVisualizerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -175,6 +178,8 @@ export function MilkdropVisualizer({
   bypassRef.current = isBypassed;
   const tempoRef = useRef(tempoRate);
   tempoRef.current = tempoRate;
+  const perfTierRef = useRef(perfTier);
+  perfTierRef.current = perfTier;
 
   const poolRef = useRef<VisualizerPreset[]>(filteredPresets);
   poolRef.current = cyclePool === 'filtered' && filteredPresets.length > 0 ? filteredPresets : library;
@@ -319,6 +324,7 @@ export function MilkdropVisualizer({
     }));
 
     let rafId = 0;
+    let frameCount = 0;
     let phase = 0;
     let bassAvg = 0.12;
     let beatImpulse = 0;
@@ -562,14 +568,15 @@ export function MilkdropVisualizer({
           const cols = Math.max(24, Math.min(48, Math.round(36 * p.density)));
           if (nowMs - lastHorizonPush > Math.max(32, 62 / p.speed)) {
             lastHorizonPush = nowMs;
-            const row = new Array(cols).fill(0).map((_, i) => {
+            const row = horizonRows.pop() ?? new Array<number>(cols).fill(0);
+            if (row.length !== cols) row.length = cols;
+            for (let i = 0; i < cols; i++) {
               const norm = p.mirrorX ? Math.abs((i / (cols - 1)) * 2 - 1) : i / (cols - 1);
               const bin = Math.floor(Math.pow(norm, 1.35) * 240) + 1;
-              return idle
+              row[i] = idle
                 ? (Math.sin(i * 0.42 + ph) * 0.5 + 0.5) * 0.18
                 : Math.min(1, (freqData[bin] / 255) * sens);
-            });
-            horizonRows.pop();
+            }
             horizonRows.unshift(row);
           }
           const horizonY = h * 0.24;
@@ -1012,8 +1019,15 @@ export function MilkdropVisualizer({
     };
 
     const render = (nowMs: number) => {
+      rafId = requestAnimationFrame(render);
+      if (document.hidden) return;
+      const tier = perfTierRef.current;
+      const skip = Math.max(1, tier?.visualizerFrameSkip ?? 1);
+      frameCount += 1;
+      if (frameCount % skip !== 0) return;
+
       const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = Math.max(0.5, Math.min(window.devicePixelRatio || 1, 2) * (tier?.visualizerScale ?? 1));
       const w = Math.max(1, rect.width);
       const h = Math.max(1, rect.height);
       if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
@@ -1098,8 +1112,6 @@ export function MilkdropVisualizer({
       }
 
       drawEngine(p, w, h, cx, cy, bEff, mEff, hEff, idle, sens, nowMs);
-
-      rafId = requestAnimationFrame(render);
     };
 
     rafId = requestAnimationFrame(render);

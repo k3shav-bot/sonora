@@ -29,6 +29,7 @@ import {
 } from '../types/sare';
 import { generate63Seats, LISTENING_MODES, WALL_MATERIALS } from '../data/sarePresets';
 import { SpeakerLiveMeter } from '../audio/sareEngine';
+import { PerformanceTierState } from '../audio/streamLock';
 
 interface CinemaAuditorium3DProps {
   state: SAREState;
@@ -37,6 +38,11 @@ interface CinemaAuditorium3DProps {
   isPlaying: boolean;
   isEnhanced: boolean;
   compact?: boolean;
+  pureAudioMode?: boolean;
+  perfTier?: PerformanceTierState;
+  forceShow3D?: boolean;
+  onForceResume3D?: () => void;
+  onTogglePureAudioMode?: () => void;
   onSelectSeat: (seatId: string) => void;
   onSelectSpeaker: (speakerId: SpeakerId) => void;
   onMoveSpeaker: (speakerId: SpeakerId, nextPos: Vec3) => void;
@@ -79,8 +85,18 @@ const _dragHit = new THREE.Vector3();
 const _camGoalPos = new THREE.Vector3();
 const _camGoalTarget = new THREE.Vector3();
 const _tmpColor = new THREE.Color();
+const _wbSpk = new THREE.Vector3();
+const _wbEar = new THREE.Vector3();
+const _wbCandL = new THREE.Vector3();
+const _wbCandR = new THREE.Vector3();
+const _wbCandC = new THREE.Vector3();
+const _wbCandB = new THREE.Vector3();
+const _wbBest = new THREE.Vector3();
+
+const FIXED_WAVE_POOL_SIZE = 72;
 
 interface WaveRingItem {
+  active: boolean;
   mesh: THREE.Mesh;
   mat: THREE.MeshBasicMaterial;
   speakerId: SpeakerId;
@@ -179,73 +195,83 @@ function nearestWallBouncePoint(
   hallH: number
 ): THREE.Vector3 {
   const halfW = hallW * 0.5;
-  const candidates: Array<{ pt: THREE.Vector3; dist: number }> = [];
+  _wbSpk.set(spk.x, spk.y, spk.z);
+  _wbEar.set(ear.x, ear.y, ear.z);
+  let bestDist = Infinity;
+  let found = false;
 
   // Left wall (x = -halfW)
   const mirrorL = -hallW - spk.x;
   const tL = (-halfW - mirrorL) / (ear.x - mirrorL || 1e-4);
   if (tL > 0 && tL < 1) {
-    const pt = new THREE.Vector3(
+    _wbCandL.set(
       -halfW + 0.05,
       THREE.MathUtils.clamp(spk.y + (ear.y - spk.y) * tL, 0.4, hallH - 0.3),
       THREE.MathUtils.clamp(spk.z + (ear.z - spk.z) * tL, 0.4, hallL - 0.4)
     );
-    candidates.push({
-      pt,
-      dist: pt.distanceTo(new THREE.Vector3(spk.x, spk.y, spk.z)) + pt.distanceTo(new THREE.Vector3(ear.x, ear.y, ear.z)),
-    });
+    const d = _wbCandL.distanceTo(_wbSpk) + _wbCandL.distanceTo(_wbEar);
+    if (d < bestDist) {
+      bestDist = d;
+      _wbBest.copy(_wbCandL);
+      found = true;
+    }
   }
 
   // Right wall (x = +halfW)
   const mirrorR = hallW - spk.x;
   const tR = (halfW - mirrorR) / (ear.x - mirrorR || 1e-4);
   if (tR > 0 && tR < 1) {
-    const pt = new THREE.Vector3(
+    _wbCandR.set(
       halfW - 0.05,
       THREE.MathUtils.clamp(spk.y + (ear.y - spk.y) * tR, 0.4, hallH - 0.3),
       THREE.MathUtils.clamp(spk.z + (ear.z - spk.z) * tR, 0.4, hallL - 0.4)
     );
-    candidates.push({
-      pt,
-      dist: pt.distanceTo(new THREE.Vector3(spk.x, spk.y, spk.z)) + pt.distanceTo(new THREE.Vector3(ear.x, ear.y, ear.z)),
-    });
+    const d = _wbCandR.distanceTo(_wbSpk) + _wbCandR.distanceTo(_wbEar);
+    if (d < bestDist) {
+      bestDist = d;
+      _wbBest.copy(_wbCandR);
+      found = true;
+    }
   }
 
   // Ceiling (y = hallH)
   const mirrorC = 2 * hallH - spk.y;
   const tC = (hallH - mirrorC) / (ear.y - mirrorC || 1e-4);
   if (tC > 0 && tC < 1) {
-    const pt = new THREE.Vector3(
+    _wbCandC.set(
       THREE.MathUtils.clamp(spk.x + (ear.x - spk.x) * tC, -halfW + 0.4, halfW - 0.4),
       hallH - 0.06,
       THREE.MathUtils.clamp(spk.z + (ear.z - spk.z) * tC, 0.4, hallL - 0.4)
     );
-    candidates.push({
-      pt,
-      dist: pt.distanceTo(new THREE.Vector3(spk.x, spk.y, spk.z)) + pt.distanceTo(new THREE.Vector3(ear.x, ear.y, ear.z)),
-    });
+    const d = _wbCandC.distanceTo(_wbSpk) + _wbCandC.distanceTo(_wbEar);
+    if (d < bestDist) {
+      bestDist = d;
+      _wbBest.copy(_wbCandC);
+      found = true;
+    }
   }
 
   // Rear wall (z = hallL)
   const mirrorB = 2 * hallL - spk.z;
   const tB = (hallL - mirrorB) / (ear.z - mirrorB || 1e-4);
   if (tB > 0 && tB < 1) {
-    const pt = new THREE.Vector3(
+    _wbCandB.set(
       THREE.MathUtils.clamp(spk.x + (ear.x - spk.x) * tB, -halfW + 0.4, halfW - 0.4),
       THREE.MathUtils.clamp(spk.y + (ear.y - spk.y) * tB, 0.4, hallH - 0.3),
       hallL - 0.06
     );
-    candidates.push({
-      pt,
-      dist: pt.distanceTo(new THREE.Vector3(spk.x, spk.y, spk.z)) + pt.distanceTo(new THREE.Vector3(ear.x, ear.y, ear.z)),
-    });
+    const d = _wbCandB.distanceTo(_wbSpk) + _wbCandB.distanceTo(_wbEar);
+    if (d < bestDist) {
+      bestDist = d;
+      _wbBest.copy(_wbCandB);
+      found = true;
+    }
   }
 
-  if (candidates.length === 0) {
-    return new THREE.Vector3((spk.x + ear.x) * 0.5, hallH - 0.1, (spk.z + ear.z) * 0.5);
+  if (!found) {
+    return _wbBest.set((spk.x + ear.x) * 0.5, hallH - 0.1, (spk.z + ear.z) * 0.5);
   }
-  candidates.sort((a, b) => a.dist - b.dist);
-  return candidates[0].pt;
+  return _wbBest;
 }
 
 export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
@@ -255,6 +281,11 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
   isPlaying,
   isEnhanced,
   compact = false,
+  pureAudioMode = false,
+  perfTier,
+  forceShow3D = false,
+  onForceResume3D,
+  onTogglePureAudioMode,
   onSelectSeat,
   onSelectSpeaker,
   onMoveSpeaker,
@@ -292,6 +323,10 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
   const onSelectSpeakerRef = useRef(onSelectSpeaker);
   const onMoveSpeakerRef = useRef(onMoveSpeaker);
 
+  const isAutoSuspended = Boolean(perfTier?.suspend3DAuditorium && !forceShow3D);
+  const perfTierRef = useRef(perfTier);
+  perfTierRef.current = perfTier;
+
   stateRef.current = state;
   seatsRef.current = seats;
   acousticsRef.current = acoustics;
@@ -315,6 +350,7 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
   const hallSig = `${state.hall.widthM.toFixed(2)}_${state.hall.lengthM.toFixed(2)}_${state.hall.heightM.toFixed(2)}_${state.hall.wallMaterial}_${state.hall.seatingLayout}`;
 
   useEffect(() => {
+    if (pureAudioMode || isAutoSuspended) return;
     const container = mountRef.current;
     if (!container) return;
 
@@ -336,11 +372,14 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
     renderer.toneMappingExposure = 1.08;
     renderer.setClearColor(0x07070b, 1);
 
+    let appliedScale = perfTierRef.current?.visualizerScale ?? 1;
     const applyRendererQuality = () => {
       const q = stateRef.current.quality;
-      const maxDpr = isSoftwareGl ? 1 : q === 'ultra' ? 2 : q === 'studio' ? 1.5 : 1;
+      appliedScale = perfTierRef.current?.visualizerScale ?? 1;
+      const baseDpr = isSoftwareGl ? 1 : q === 'ultra' ? 1.75 : q === 'studio' ? 1.25 : 1;
+      const maxDpr = Math.max(0.6, baseDpr * appliedScale);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
-      renderer.shadowMap.enabled = !isSoftwareGl && q !== 'performance';
+      renderer.shadowMap.enabled = !isSoftwareGl && q === 'ultra' && appliedScale >= 0.9;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       const w = Math.max(1, container.clientWidth);
       const h = Math.max(1, container.clientHeight);
@@ -498,10 +537,37 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
     const rayLines = new Map<SpeakerId, { line: THREE.Line; mat: THREE.LineBasicMaterial; pos: Float32Array }>();
     const reflLines = new Map<SpeakerId, { line: THREE.Line; mat: THREE.LineBasicMaterial; pos: Float32Array }>();
 
-    // Sound propagation wave ring pool
+    // Preallocated Sound propagation wave ring pool (72 reusable meshes/materials -> zero GC in tick)
     const waveRingGeo = new THREE.RingGeometry(0.84, 1.0, 28);
     const wavePool: WaveRingItem[] = [];
+    for (let i = 0; i < FIXED_WAVE_POOL_SIZE; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xeed091,
+        transparent: true,
+        opacity: 0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(waveRingGeo, mat);
+      mesh.visible = false;
+      vizGroup.add(mesh);
+      wavePool.push({
+        active: false,
+        mesh,
+        mat,
+        speakerId: 'FL',
+        age: 0,
+        maxAge: 1.0,
+        startPos: new THREE.Vector3(),
+        quat: new THREE.Quaternion(),
+        speed: 5.0,
+        baseScale: 0.3,
+      });
+    }
     const lastWaveSpawn = new Map<SpeakerId, number>();
+    const tickAcMap = new Map<SpeakerId, ComputedSpeakerAcoustics>();
+    const tickMeterMap = new Map<SpeakerId, SpeakerLiveMeter>();
+    let vizFrameCounter = 0;
 
     const initSpeakerRigs = () => {
       disposeObjectTree(speakersGroup);
@@ -1070,6 +1136,12 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
       const selSeat = currentSeats.find((s) => s.id === selId) || currentSeats[31];
       if (selSeat) {
         listenerGroup.position.set(selSeat.earPos.x, selSeat.earPos.y, selSeat.earPos.z);
+        listenerGroup.rotation.set(
+          ((stateRef.current.headPitchDeg || 0) * Math.PI) / 180,
+          -((stateRef.current.headYawDeg || 0) * Math.PI) / 180,
+          0,
+          'YXZ'
+        );
       }
     };
 
@@ -1369,13 +1441,45 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
       screenTex.needsUpdate = true;
     };
 
-    // Frame pacing helper (fenceSync on software WebGL, native rAF on GPU)
+    // Frame pacing & visibility suspension (zero wasted GPU work when tab/viewport hidden)
     let disposed = false;
     let rafId = 0;
     let lastTime = performance.now();
+    let isInViewport = true;
+    let isLoopSuspended = false;
+
+    const io =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              const vis = entries.some((e) => e.isIntersecting);
+              isInViewport = vis;
+              if (vis && !document.hidden && isLoopSuspended && !disposed) {
+                isLoopSuspended = false;
+                lastTime = performance.now();
+                scheduleNext(tick);
+              }
+            },
+            { threshold: 0.02 }
+          )
+        : null;
+    io?.observe(container);
+
+    const onVisibilityChange = () => {
+      if (!document.hidden && isInViewport && isLoopSuspended && !disposed) {
+        isLoopSuspended = false;
+        lastTime = performance.now();
+        scheduleNext(tick);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     const scheduleNext = (cb: () => void) => {
       if (disposed) return;
+      if (document.hidden || !isInViewport) {
+        isLoopSuspended = true;
+        return;
+      }
       if (isSoftwareGl) {
         const gl = renderer.getContext() as WebGL2RenderingContext;
         if (typeof gl.fenceSync === 'function') {
@@ -1402,6 +1506,23 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
 
     const tick = () => {
       if (disposed) return;
+      if (document.hidden || !isInViewport) {
+        isLoopSuspended = true;
+        return;
+      }
+
+      const tier = perfTierRef.current;
+      const nextScale = tier?.visualizerScale ?? 1;
+      if (Math.abs(nextScale - appliedScale) > 0.05) {
+        applyRendererQuality();
+      }
+      vizFrameCounter += 1;
+      const frameSkip = Math.max(1, tier?.visualizerFrameSkip ?? 1);
+      if (vizFrameCounter % frameSkip !== 0 && !isCamTransitioning) {
+        scheduleNext(tick);
+        return;
+      }
+
       const now = performance.now();
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
@@ -1432,19 +1553,32 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
       const currentSeats = seatsRef.current;
       const selSeat = currentSeats.find((s) => s.id === st.selectedSeatId) || currentSeats[31];
       const ear = selSeat.earPos;
-      const acMap = new Map(acousticsRef.current.map((a) => [a.id, a]));
+
+      tickAcMap.clear();
+      const acList = acousticsRef.current;
+      for (let i = 0; i < acList.length; i++) {
+        tickAcMap.set(acList[i].id, acList[i]);
+      }
+
+      tickMeterMap.clear();
       const meters = readMetersRef.current();
-      const meterMap = new Map(meters.map((m) => [m.id, m]));
+      for (let i = 0; i < meters.length; i++) {
+        tickMeterMap.set(meters[i].id, meters[i]);
+      }
 
       let sumRms = 0;
       let sumBass = 0;
       let audibleCount = 0;
       const maxWaves = st.quality === 'ultra' ? 72 : st.quality === 'studio' ? 48 : 26;
+      let activeWaves = 0;
+      for (let i = 0; i < wavePool.length; i++) {
+        if (wavePool[i].active) activeWaves += 1;
+      }
 
       for (const spk of st.speakers) {
         const rig = speakerRigs.get(spk.id);
-        const ac = acMap.get(spk.id);
-        const m = meterMap.get(spk.id);
+        const ac = tickAcMap.get(spk.id);
+        const m = tickMeterMap.get(spk.id);
         const isAudible = Boolean(ac ? ac.isAudible : spk.power && !spk.mute);
         const sareActive = st.enabled && isEnhancedRef.current;
         const rms = isAudible && sareActive && m ? m.rms : 0;
@@ -1470,40 +1604,38 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
           }
         }
 
-        // 2. Spawn 3D sound propagation wave ONLY when speaker is audible AND carries real audio energy
-        if (st.viz.showWaves && isAudible && sareActive && rms > 0.025 && wavePool.length < maxWaves) {
+        // 2. Spawn 3D sound propagation wave ONLY when speaker is audible AND carries real audio energy (zero GC)
+        if (st.viz.showWaves && isAudible && sareActive && rms > 0.025 && activeWaves < maxWaves) {
           const prevSpawn = lastWaveSpawn.get(spk.id) || 0;
           const intervalMs = Math.max(190, 520 - rms * 300);
           if (now - prevSpawn > intervalMs) {
-            lastWaveSpawn.set(spk.id, now);
-            aimToDirection(spk.aimYawDeg, spk.aimPitchDeg, _dir);
-            const q = new THREE.Quaternion().setFromUnitVectors(_zAxis, _dir);
-            const waveMat = new THREE.MeshBasicMaterial({
-              color: BAND_COLORS[dominantBand].clone(),
-              transparent: true,
-              opacity: Math.min(0.68, 0.18 + rms * 0.62),
-              side: THREE.DoubleSide,
-              depthWrite: false,
-            });
-            const mesh = new THREE.Mesh(waveRingGeo, waveMat);
-            const start = new THREE.Vector3(spk.position.x, spk.position.y, spk.position.z).addScaledVector(
-              _dir,
-              0.32
-            );
-            mesh.position.copy(start);
-            mesh.quaternion.copy(q);
-            vizGroup.add(mesh);
-            wavePool.push({
-              mesh,
-              mat: waveMat,
-              speakerId: spk.id,
-              age: 0,
-              maxAge: spk.group === 'lfe' ? 1.35 : 1.05,
-              startPos: start,
-              quat: q,
-              speed: spk.group === 'lfe' ? 4.4 : 5.4,
-              baseScale: spk.group === 'lfe' ? 0.48 : 0.28,
-            });
+            let slot: WaveRingItem | null = null;
+            for (let wi = 0; wi < wavePool.length; wi++) {
+              if (!wavePool[wi].active) {
+                slot = wavePool[wi];
+                break;
+              }
+            }
+            if (slot) {
+              lastWaveSpawn.set(spk.id, now);
+              aimToDirection(spk.aimYawDeg, spk.aimPitchDeg, _dir);
+              _quat.setFromUnitVectors(_zAxis, _dir);
+              slot.active = true;
+              slot.speakerId = spk.id;
+              slot.age = 0;
+              slot.maxAge = spk.group === 'lfe' ? 1.35 : 1.05;
+              slot.speed = spk.group === 'lfe' ? 4.4 : 5.4;
+              slot.baseScale = spk.group === 'lfe' ? 0.48 : 0.28;
+              slot.quat.copy(_quat);
+              slot.startPos.set(spk.position.x, spk.position.y, spk.position.z).addScaledVector(_dir, 0.32);
+              slot.mat.color.copy(BAND_COLORS[dominantBand]);
+              slot.mat.opacity = Math.min(0.68, 0.18 + rms * 0.62);
+              slot.mesh.position.copy(slot.startPos);
+              slot.mesh.quaternion.copy(slot.quat);
+              slot.mesh.scale.set(slot.baseScale, slot.baseScale, 1);
+              slot.mesh.visible = true;
+              activeWaves += 1;
+            }
           }
         }
 
@@ -1524,7 +1656,7 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
           }
         }
 
-        // 4. Early wall reflection bounce path (approximate nearest-surface image source)
+        // 4. Early wall reflection bounce path (zero-allocation nearest-surface image source)
         const refl = reflLines.get(spk.id);
         if (refl) {
           const showR =
@@ -1559,16 +1691,16 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
         }
       }
 
-      // Advance & cull sound propagation wave rings (immediately clear rings from muted speakers!)
-      for (let i = wavePool.length - 1; i >= 0; i--) {
+      // Advance & deactivate pooled sound propagation wave rings (zero GC)
+      for (let i = 0; i < wavePool.length; i++) {
         const w = wavePool[i];
-        const ac = acMap.get(w.speakerId);
+        if (!w.active) continue;
+        const ac = tickAcMap.get(w.speakerId);
         const stillAudible = Boolean(ac && ac.isAudible && st.enabled && isEnhancedRef.current);
         w.age += dt;
         if (!st.viz.showWaves || !stillAudible || w.age >= w.maxAge) {
-          vizGroup.remove(w.mesh);
-          w.mat.dispose();
-          wavePool.splice(i, 1);
+          w.active = false;
+          w.mesh.visible = false;
           continue;
         }
         const progress = w.age / w.maxAge;
@@ -1587,9 +1719,9 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
             const seat = currentSeats[i];
             let energy = 0;
             for (const spk of st.speakers) {
-              const ac = acMap.get(spk.id);
+              const ac = tickAcMap.get(spk.id);
               if (!ac || !ac.isAudible) continue;
-              const m = meterMap.get(spk.id);
+              const m = tickMeterMap.get(spk.id);
               const sig = st.enabled && isEnhancedRef.current && m && m.rms > 0.01 ? m.rms : 0.14;
               const dx = spk.position.x - seat.earPos.x;
               const dy = spk.position.y - seat.earPos.y;
@@ -1636,6 +1768,8 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
       disposed = true;
       cancelAnimationFrame(rafId);
       ro.disconnect();
+      io?.disconnect();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
@@ -1651,7 +1785,7 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
       renderer.dispose();
       sceneApiRef.current = null;
     };
-  }, []);
+  }, [pureAudioMode, isAutoSuspended]);
 
   // Rebuild architecture when hall dimensions / material / seating layout change
   useEffect(() => {
@@ -1664,13 +1798,13 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
     sceneApiRef.current?.syncSpeakers();
   }, [state.speakers, state.selectedSpeakerId, acoustics]);
 
-  // Sync seat highlight & smoothly move first-person camera when switching seats
+  // Sync seat highlight, listener head orientation & smoothly move first-person camera when switching seats
   useEffect(() => {
     sceneApiRef.current?.syncSeatsVisual();
     if (state.cameraMode === 'first-person') {
       sceneApiRef.current?.snapCameraToMode('first-person', false);
     }
-  }, [state.selectedSeatId, state.cameraMode]);
+  }, [state.selectedSeatId, state.cameraMode, state.headYawDeg, state.headPitchDeg]);
 
   // Trigger camera preset transition on cameraMode change
   useEffect(() => {
@@ -1682,13 +1816,64 @@ export const CinemaAuditorium3D: React.FC<CinemaAuditorium3DProps> = ({
     sceneApiRef.current?.updateQuality();
   }, [state.quality]);
 
+  if (pureAudioMode) {
+    return (
+      <div className="rounded-2xl border border-[#e6c88a]/25 bg-[#09090e] px-6 py-8 text-center">
+        <div className="inline-flex items-center gap-2 rounded-lg border border-[#e6c88a]/35 bg-[#d4af65]/12 px-2.5 py-1 font-mono text-[10px] font-semibold tracking-wider text-[#eed091] uppercase">
+          Pure Audio Mode · 0% GPU 3D Overhead
+        </div>
+        <p className="mt-2.5 text-sm font-medium text-[#f4e6c6]">
+          SONORA HyperAcoustic 2.0 is running at full audio fidelity
+        </p>
+        <p className="mt-1 font-mono text-[11px] text-[#a79b85]">
+          {activeModeProfile.name} · Seat {selectedSeat.id} · {activeSpeakerCount}/16 Virtual Speakers · 343 m/s
+        </p>
+        {onTogglePureAudioMode && (
+          <button
+            type="button"
+            onClick={onTogglePureAudioMode}
+            className="mt-4 rounded-xl border border-[#e6c88a]/40 bg-[#d4af65]/16 px-3.5 py-1.5 text-xs font-medium text-[#fae7b5] hover:bg-[#d4af65]/26"
+          >
+            Resume 3D Auditorium Viewport
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (isAutoSuspended) {
+    return (
+      <div className="rounded-2xl border border-amber-400/30 bg-[#09090e] px-6 py-8 text-center">
+        <div className="inline-flex items-center gap-2 rounded-lg border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 font-mono text-[10px] font-semibold tracking-wider text-amber-200 uppercase">
+          Paused by StreamLock (Tier {perfTier?.tier}: {perfTier?.label})
+        </div>
+        <p className="mt-2.5 text-sm font-medium text-[#f4e6c6]">
+          3D Cinema Viewport paused automatically to protect uninterrupted audio
+        </p>
+        <p className="mt-1 font-mono text-[11px] text-[#a79b85]">
+          {perfTier?.userNotice ||
+            `${activeModeProfile.name} · Seat ${selectedSeat.id} · ${activeSpeakerCount}/16 Virtual Speakers active`}
+        </p>
+        {onForceResume3D && (
+          <button
+            type="button"
+            onClick={onForceResume3D}
+            className="mt-4 rounded-xl border border-[#e6c88a]/40 bg-[#d4af65]/16 px-3.5 py-1.5 text-xs font-medium text-[#fae7b5] hover:bg-[#d4af65]/26"
+          >
+            Override &amp; Resume 3D Viewport
+          </button>
+        )}
+      </div>
+    );
+  }
+
   if (webglError) {
     return (
       <div className="rounded-2xl border border-[#e6c88a]/25 bg-[#0b0a10] p-6 text-center text-sm text-[#e8dcc4]">
         <p className="font-medium text-[#eed091]">3D Cinema Viewport Unavailable</p>
         <p className="mt-1 text-xs text-[#b5a992]">{webglError}</p>
         <p className="mt-2 text-xs text-[#9c917d]">
-          The 16-speaker SARE 1.0 audio engine remains fully active via the control panel below.
+          The 16-speaker HyperAcoustic 2.0 audio engine remains fully active via the control panel below.
         </p>
       </div>
     );

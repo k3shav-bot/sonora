@@ -1,17 +1,23 @@
-# SONORA Tab Audio Bridge (Chrome & Edge · Manifest V3)
+# SONORA HyperAcoustic 2.0 — Chrome & Edge Extension (Manifest V3)
 
-Companion browser extension for explicit, one-click tab audio capture (e.g. YouTube Music) using official Chromium `chrome.tabCapture` and `chrome.offscreen` APIs.
+Official-API companion extension that captures active tab audio (e.g. YouTube Music) using `chrome.tabCapture` and processes it **directly inside an MV3 offscreen document** with an embedded Web Audio DSP engine.
+
+## Audio Architecture
+Because Chromium's Manifest V3 security model isolates `chrome.tabCapture` streams to the extension origin, this extension runs a dedicated real-time HyperAcoustic 2.0 DSP chain inside `offscreen.js`:
+- 20 Hz infrasonic rumble guard
+- 3-band cinema bass (`20–45 Hz` sub, `45–80 Hz` impact, `80–150 Hz` punch)
+- Mid-side vocal clarity anchor + allpass stereo externalization
+- Early wall reflection pair (ambient side only so vocals stay sharp)
+- Automatic headroom compensation & peak safety limiter
 
 ## Safeguards
-- Requires explicit user click inside the extension popup.
-- Automatically mutes the source tab while capturing to avoid duplicate audio / feedback loops, and restores the original mute state when stopped.
-- Prevents conflicting concurrent captures.
+- Requires explicit user click activation in the popup.
+- Automatically mutes the source tab during processing to prevent duplicate audio / feedback loops, and restores the previous mute state when stopped.
 - Never bypasses DRM, extracts unauthorized streams, or downloads copyrighted audio.
+- For the full interactive **16-speaker 3D cinema auditorium**, use the **Captures** tab inside the SONORA web app (`getDisplayMedia`).
 
 ## Installation (Load Unpacked)
 1. Unzip `sonora-ytm-bridge-mv3.zip` to a local folder.
-2. Open `chrome://extensions` (Chrome) or `edge://extensions` (Edge).
-3. Enable **Developer mode** (top right).
-4. Click **Load unpacked** and select the extracted folder.
-5. Open `https://music.youtube.com`, play a track, and click the **SONORA** toolbar icon to activate tab capture.
-6. In SONORA, open the **Captures** source tab to process the live audio through the 16-speaker SARE 1.0 auditorium.
+2. Open `chrome://extensions` or `edge://extensions`.
+3. Enable **Developer mode** and click **Load unpacked** → select the extracted folder.
+4. Open `https://music.youtube.com`, start playback, click the **SONORA** icon, and press **Process Active Tab Audio**.

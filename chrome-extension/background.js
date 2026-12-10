@@ -1,11 +1,20 @@
 const OFFSCREEN_PATH = 'offscreen.html';
 
+const DEFAULT_DSP = {
+  enabled: true,
+  preset: 'cinema',
+  bassDb: 3.0,
+  vocalDb: 1.8,
+  spatialWidth: 68,
+  streamLockProfile: 'automatic',
+};
+
 let activeState = {
   capturing: false,
   tabId: null,
   tabTitle: '',
-  monitorLocally: false,
   previousMuted: false,
+  dspConfig: { ...DEFAULT_DSP },
 };
 
 async function ensureOffscreenDocument() {
@@ -15,7 +24,7 @@ async function ensureOffscreenDocument() {
     url: OFFSCREEN_PATH,
     reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK'],
     justification:
-      'Captures active tab audio via chrome.tabCapture with explicit user consent for SONORA Acoustic Reality Engine processing.',
+      'Processes active tab audio via chrome.tabCapture through the embedded SONORA HyperAcoustic 2.0 Web Audio DSP engine with explicit user consent.',
   });
 }
 
@@ -39,8 +48,8 @@ async function stopCaptureInternal() {
     capturing: false,
     tabId: null,
     tabTitle: '',
-    monitorLocally: false,
     previousMuted: false,
+    dspConfig: { ...activeState.dspConfig },
   };
 }
 
@@ -52,6 +61,16 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.target === 'offscreen') return false;
+
+  if (message.type === 'OFFSCREEN_STREAM_ENDED') {
+    (async () => {
+      if (activeState.capturing) {
+        await stopCaptureInternal();
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
 
   if (message.type === 'GET_STATUS') {
     sendResponse({ ok: true, state: activeState });
@@ -71,7 +90,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
 
-        // Prevent duplicate/conflicting captures
         if (activeState.capturing) {
           await stopCaptureInternal();
         }
@@ -82,12 +100,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
         await ensureOffscreenDocument();
 
-        const monitorLocally = Boolean(message.monitorLocally);
+        if (message.dspConfig) {
+          activeState.dspConfig = { ...activeState.dspConfig, ...message.dspConfig };
+        }
+
         const resp = await chrome.runtime.sendMessage({
           target: 'offscreen',
           type: 'START_CAPTURE',
           streamId,
-          monitorLocally,
+          dspConfig: activeState.dspConfig,
         });
 
         if (!resp || !resp.ok) {
@@ -96,7 +117,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
 
-        // Mute original tab playback to prevent duplicate audio / echo loops
+        // Mute original tab playback to guarantee zero duplicated audio / echo loops
         const previousMuted = Boolean(tab.mutedInfo?.muted);
         await chrome.tabs.update(tab.id, { muted: true });
 
@@ -104,8 +125,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           capturing: true,
           tabId: tab.id,
           tabTitle: tab.title || 'Active Tab',
-          monitorLocally,
           previousMuted,
+          dspConfig: { ...activeState.dspConfig },
         };
         sendResponse({ ok: true, state: activeState });
       } catch (err) {
@@ -116,15 +137,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === 'SET_MONITOR') {
+  if (message.type === 'UPDATE_DSP') {
     (async () => {
-      activeState.monitorLocally = Boolean(message.monitorLocally);
+      activeState.dspConfig = { ...activeState.dspConfig, ...(message.dspConfig || {}) };
       try {
         if (await chrome.offscreen.hasDocument()) {
           await chrome.runtime.sendMessage({
             target: 'offscreen',
-            type: 'SET_MONITOR',
-            monitorLocally: activeState.monitorLocally,
+            type: 'UPDATE_DSP',
+            dspConfig: activeState.dspConfig,
           });
         }
       } catch {

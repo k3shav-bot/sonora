@@ -2,10 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>SONORA Bridge</title>
+    <title>SONORA HyperAcoustic 2.0</title>
     <style>
       body {
-        width: 310px;
+        width: 320px;
         margin: 0;
         padding: 14px;
         font-family: system-ui, -apple-system, sans-serif;
@@ -27,19 +27,13 @@
         color: #f7df9d;
       }
       .badge {
-        font-size: 10px;
+        font-size: 9px;
         font-family: monospace;
         padding: 2px 6px;
         border-radius: 5px;
         background: rgba(212, 175, 101, 0.16);
         border: 1px solid rgba(238, 208, 145, 0.35);
         color: #eed091;
-      }
-      .desc {
-        font-size: 11px;
-        line-height: 1.45;
-        color: #b7aa92;
-        margin: 0 0 12px;
       }
       .status {
         font-size: 11px;
@@ -51,14 +45,43 @@
         margin-bottom: 10px;
         word-break: break-word;
       }
+      .panel {
+        padding: 10px;
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(238, 208, 145, 0.14);
+        margin-bottom: 10px;
+      }
       label.row {
         display: flex;
         align-items: center;
         justify-content: space-between;
         font-size: 11px;
         color: #d6c9b1;
-        margin-bottom: 12px;
-        cursor: pointer;
+        margin-bottom: 8px;
+      }
+      .slider-wrap {
+        margin-bottom: 8px;
+      }
+      .slider-head {
+        display: flex;
+        justify-content: space-between;
+        font-size: 10px;
+        font-family: monospace;
+        color: #cbbda4;
+        margin-bottom: 2px;
+      }
+      input[type='range'] {
+        width: 100%;
+        accent-color: #d4af65;
+      }
+      select {
+        background: #16151e;
+        color: #f3e6ca;
+        border: 1px solid rgba(238, 208, 145, 0.3);
+        border-radius: 6px;
+        padding: 3px 6px;
+        font-size: 11px;
       }
       button {
         width: 100%;
@@ -77,7 +100,7 @@
         color: #ffd0b8;
       }
       .note {
-        margin-top: 10px;
+        margin-top: 9px;
         font-size: 10px;
         color: #8f836f;
         line-height: 1.4;
@@ -87,19 +110,50 @@
   <body>
     <div class="brand">
       <h1>SONORA</h1>
-      <span class="badge">MV3 BRIDGE</span>
+      <span class="badge">HYPERACOUSTIC 2.0</span>
     </div>
-    <p class="desc">
-      Capture audio from the active YouTube Music or streaming tab with duplicate-audio muting enabled.
-    </p>
-    <div id="status" class="status">Idle — click below on your music tab.</div>
-    <label class="row">
-      <span>Local monitor passthrough</span>
-      <input id="monitorToggle" type="checkbox" />
-    </label>
-    <button id="toggleBtn" type="button">Capture Active Tab Audio</button>
+    <div id="status" class="status">Idle — open music.youtube.com and click Start.</div>
+
+    <div class="panel">
+      <label class="row">
+        <span>DSP Engine Power</span>
+        <input id="dspEnabled" type="checkbox" checked />
+      </label>
+      <label class="row">
+        <span>Acoustic Mode</span>
+        <select id="presetSelect">
+          <option value="cinema">Reference Cinema</option>
+          <option value="concert">Live Concert</option>
+          <option value="vocal">Vocal Clarity</option>
+          <option value="studio">Studio Neutral</option>
+        </select>
+      </label>
+      <label class="row">
+        <span>StreamLock Buffer</span>
+        <select id="streamLockSelect">
+          <option value="automatic">Automatic (Adaptive)</option>
+          <option value="low-latency">Low Latency (20–40ms)</option>
+          <option value="balanced">Balanced (40–80ms)</option>
+          <option value="ultra-smooth">Ultra Smooth (80–150ms)</option>
+        </select>
+      </label>
+      <div class="slider-wrap">
+        <div class="slider-head"><span>3-Band Cinema Bass</span><span id="bassVal">+3.0 dB</span></div>
+        <input id="bassSlider" type="range" min="-6" max="9" step="0.5" value="3" />
+      </div>
+      <div class="slider-wrap">
+        <div class="slider-head"><span>Vocal Anchor</span><span id="vocalVal">+1.8 dB</span></div>
+        <input id="vocalSlider" type="range" min="-6" max="8" step="0.5" value="1.8" />
+      </div>
+      <div class="slider-wrap" style="margin-bottom: 0;">
+        <div class="slider-head"><span>Spatial Externalization</span><span id="widthVal">68%</span></div>
+        <input id="widthSlider" type="range" min="0" max="100" step="2" value="68" />
+      </div>
+    </div>
+
+    <button id="toggleBtn" type="button">Process Active Tab Audio</button>
     <p class="note">
-      Requires explicit click activation. Automatically mutes the source tab to prevent echo. Does not bypass DRM or download streams.
+      Runs embedded Web Audio DSP inside the MV3 offscreen document and mutes the source tab to prevent echo. For the full 16-speaker 3D auditorium, use SONORA’s web Captures tab. Zero DRM bypass.
     </p>
     <script src="popup.js"></script>
   </body>

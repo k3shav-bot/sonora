@@ -28,7 +28,7 @@ export interface RadioStationInfo {
 
 export type VisualizerMode = 'spectrum' | 'waveform' | 'spectrogram' | 'vectorscope';
 
-export type WorkspaceTab = 'console' | 'visuals' | 'eq32' | 'spatial' | 'fx' | 'noise' | 'presets';
+export type WorkspaceTab = 'quantum' | 'console' | 'sai' | 'visuals' | 'eq32' | 'spatial' | 'fx' | 'noise' | 'presets';
 
 export type TargetSampleRate = 44100 | 48000 | 96000;
 

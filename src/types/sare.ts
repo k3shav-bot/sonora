@@ -26,6 +26,12 @@ export interface Vec3 {
   z: number; // metres (0 screen front .. length rear wall)
 }
 
+export interface ChannelEQBand {
+  freqHz: number;
+  gainDb: number; // -12 .. +12 dB
+  q: number; // 0.4 .. 6.0
+}
+
 export interface VirtualSpeaker {
   id: SpeakerId;
   code: string;
@@ -42,6 +48,19 @@ export interface VirtualSpeaker {
   phaseInvert: boolean; // 180 deg polarity flip
   crossoverHz: number; // 40 to 200 Hz (LP for LFE, HP for satellites)
   directivity: number; // 0 (omni) to 1 (tight cinema horn)
+  // SONORA Quantum Precision Channel Processing (lazy-instantiated in DSP only when active)
+  inputTrimDb?: number; // -12 .. +12 dB
+  hpfEnabled?: boolean;
+  hpfHz?: number; // 20 .. 260 Hz
+  lpfEnabled?: boolean;
+  lpfHz?: number; // 1500 .. 20000 Hz
+  eqEnabled?: boolean;
+  eqBands?: [ChannelEQBand, ChannelEQBand, ChannelEQBand, ChannelEQBand];
+  compEnabled?: boolean;
+  compThresholdDb?: number; // -36 .. 0 dB
+  compRatio?: number; // 1 .. 10
+  satEnabled?: boolean;
+  satDrive?: number; // 0 .. 100 %
 }
 
 export interface SeatCoord {
@@ -136,9 +155,20 @@ export interface SAREState {
   viz: SAREVizOptions;
   autoHeadroom: boolean;
   masterTrimDb: number; // -12 .. +6 dB
-  subwooferCrossoverHz: number; // 50 .. 160 Hz global LFE recommendation/sync
+  subwooferCrossoverHz: number; // 50 .. 160 Hz global LFE complementary LR4 crossover
   lfeGainDb: number; // -12 .. +9 dB
-  upmixWidth: number; // 0 .. 100 % surround/height extraction depth
+  upmixWidth: number; // 0 .. 100 % surround/height stereo upmix extraction (not native multichannel)
+  // HyperAcoustic 2.0 extensions
+  headYawDeg: number; // -90 .. +90 deg manual listener head rotation
+  headPitchDeg: number; // -45 .. +45 deg manual listener head tilt
+  externalization: number; // 0 .. 100 % out-of-head binaural externalization strength
+  vocalStability: number; // 0 .. 100 % front-center vocal anchor stability
+  bassSubGainDb: number; // -6 .. +9 dB (20–45 Hz deep sub-bass)
+  bassImpactGainDb: number; // -6 .. +9 dB (45–80 Hz cinema impact)
+  bassPunchGainDb: number; // -6 .. +9 dB (80–150 Hz musical punch)
+  bassHarmonicDrive: number; // 0 .. 100 % band-limited warm harmonic enhancement
+  allowCreativeEcho: boolean; // keep optional DJ echo active when SARE is enabled
+  customBrirName: string | null; // optional user-loaded measured HRTF/BRIR WAV name
 }
 
 export interface SpeakerCalibrationItem {

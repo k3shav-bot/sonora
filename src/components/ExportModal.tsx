@@ -124,6 +124,18 @@ export function ExportModal({
                 </div>
               </div>
 
+              <div className="rounded-lg border border-[#e6c88a]/20 bg-[#121118] px-3 py-2.5 text-[11px] leading-relaxed text-[#b9ae98]">
+                <div className="font-mono text-[10px] font-semibold tracking-wider text-[#eed091] uppercase">
+                  HyperAcoustic 2.0 Offline Export Disclosure
+                </div>
+                <p className="mt-1">
+                  Includes: active denoising, 32-band EQ, SARE 2.0 16-speaker virtual cinema (current seat, 3-band bass, LR4 crossover, image-source reflections &amp; reverb tail), headphone calibration, and 5 ms look-ahead peak limiter.
+                </p>
+                <p className="mt-1 text-[10px] text-[#8f8470]">
+                  Not animated offline: live 8D auto-orbit movement, live noise-floor learning, or custom BRIR files whose sample rate differs from the chosen export rate.
+                </p>
+              </div>
+
               {error && (
                 <p className="text-[12px] text-[#E05A4F]" role="alert">
                   {error}

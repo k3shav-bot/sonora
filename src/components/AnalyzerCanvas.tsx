@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { SonoraDSPEngine } from '../audio/dspEngine';
+import { PerformanceTierState } from '../audio/streamLock';
 import { DSPParams, VisualizerMode } from '../types/audio';
 
 interface AnalyzerCanvasProps {
@@ -9,6 +10,7 @@ interface AnalyzerCanvasProps {
   isBypassed: boolean;
   isActive: boolean;
   showRawOverlay: boolean;
+  perfTier?: PerformanceTierState;
 }
 
 const FREQ_TICKS = [30, 60, 100, 250, 500, 1000, 2000, 4000, 8000, 12000, 16000];
@@ -61,6 +63,7 @@ export function AnalyzerCanvas({
   isBypassed,
   isActive,
   showRawOverlay,
+  perfTier,
 }: AnalyzerCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const specBufferRef = useRef<HTMLCanvasElement | null>(null);
@@ -70,6 +73,8 @@ export function AnalyzerCanvas({
   bypassRef.current = isBypassed;
   const overlayRef = useRef(showRawOverlay);
   overlayRef.current = showRawOverlay;
+  const perfTierRef = useRef(perfTier);
+  perfTierRef.current = perfTier;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -78,6 +83,8 @@ export function AnalyzerCanvas({
     if (!ctx) return;
 
     let rafId = 0;
+    let frameCount = 0;
+    let specColImg: ImageData | null = null;
     const rawFreq = new Float32Array(1024);
     const enhFreq = new Float32Array(1024);
     const rawTime = new Float32Array(1024);
@@ -97,7 +104,8 @@ export function AnalyzerCanvas({
 
     const resize = () => {
       const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const scale = perfTierRef.current?.visualizerScale ?? 1;
+      const dpr = Math.max(0.5, Math.min(window.devicePixelRatio || 1, 2) * scale);
       if (canvas.width !== Math.floor(rect.width * dpr) || canvas.height !== Math.floor(rect.height * dpr)) {
         canvas.width = Math.max(1, Math.floor(rect.width * dpr));
         canvas.height = Math.max(1, Math.floor(rect.height * dpr));
@@ -364,7 +372,10 @@ export function AnalyzerCanvas({
         const logMax = Math.log10(MAX_FREQ);
         const binHz = nyquist / enhFreq.length;
 
-        const img = octx.createImageData(2, off.height);
+        if (!specColImg || specColImg.height !== off.height) {
+          specColImg = octx.createImageData(2, off.height);
+        }
+        const img = specColImg;
         for (let y = 0; y < off.height; y++) {
           const frac = 1 - y / (off.height - 1);
           const freq = Math.pow(10, logMin + frac * (logMax - logMin));
@@ -457,12 +468,17 @@ export function AnalyzerCanvas({
     };
 
     const render = () => {
+      rafId = requestAnimationFrame(render);
+      if (document.hidden) return;
+      const skip = Math.max(1, perfTierRef.current?.visualizerFrameSkip ?? 1);
+      frameCount += 1;
+      if (frameCount % skip !== 0) return;
+
       const { width, height } = resize();
       if (mode === 'spectrum') drawSpectrum(width, height);
       else if (mode === 'waveform') drawWaveform(width, height);
       else if (mode === 'spectrogram') drawSpectrogram(width, height);
       else drawVectorscope(width, height);
-      rafId = requestAnimationFrame(render);
     };
 
     rafId = requestAnimationFrame(render);

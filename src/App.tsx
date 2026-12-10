@@ -26,8 +26,17 @@ import {
   Disc3,
   Library,
   Globe,
+  Power,
+  Brain,
+  Cpu,
+  ShieldCheck,
 } from 'lucide-react';
-import { SonoraDSPEngine } from './audio/dspEngine';
+import { ABCompareMode, SonoraDSPEngine } from './audio/dspEngine';
+import {
+  PerformanceTierState,
+  STREAMLOCK_PROFILES,
+  StreamLockProfile,
+} from './audio/streamLock';
 import { analyzeLiveSpectralAutoEQ } from './audio/autoEq';
 import {
   AIAnalysisResult,
@@ -83,8 +92,18 @@ import {
   generate63Seats,
   getListeningMode,
   LISTENING_MODES,
+  SPEAKER_ORDER,
 } from './data/sarePresets';
 import { SpeakerLiveMeter } from './audio/sareEngine';
+import { AcousticCommandCenter } from './components/AcousticCommandCenter';
+import { QuantumConsole } from './components/quantum/QuantumConsole';
+import { QuantumPerformanceMode, QuantumSceneSnapshot } from './data/quantumScenes';
+import {
+  createInitialSAIState,
+  SAIState,
+  saveRatedConfigs,
+  saveSoundDNA,
+} from './types/sai';
 import {
   MilkdropStyleId,
   MilkdropThemeId,
@@ -152,7 +171,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Navigation & UI state
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('console');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('quantum');
   const [heroView, setHeroView] = useState<'soundstage' | VisualizerMode>('soundstage');
   const [showRawOverlay, setShowRawOverlay] = useState(true);
   const [exportOpen, setExportOpen] = useState(false);
@@ -204,9 +223,94 @@ export default function App() {
   const [lastRecordingUrl, setLastRecordingUrl] = useState<string | null>(null);
   const [lastRecordingName, setLastRecordingName] = useState<string | null>(null);
 
-  // SARE 1.0 Acoustic Reality Engine state
+  // SONORA True A/B — Master Engine Power + Loudness Matched Comparison + Pure Audio Mode
+  const [enginePowered, setEnginePowered] = useState(true);
+  const [abCompareMode, setAbCompareMode] = useState<ABCompareMode>('loudness-matched');
+  const [loudnessMatchTrimDb, setLoudnessMatchTrimDb] = useState(0);
+  const [dspSuspended, setDspSuspended] = useState(false);
+  const [pureAudioMode, setPureAudioMode] = useState(false);
+  const [monoCheck, setMonoCheck] = useState(false);
+  const [quantumPerfMode, setQuantumPerfMode] = useState<QuantumPerformanceMode>('reference');
+  const [streamLockProfile, setStreamLockProfile] = useState<StreamLockProfile>(() =>
+    engine.getStreamLockProfile()
+  );
+  const [perfState, setPerfState] = useState<PerformanceTierState>(() =>
+    engine.getPerformanceTierState()
+  );
+  const [forceShow3D, setForceShow3D] = useState(false);
+  const [dismissedTierNoticeTier, setDismissedTierNoticeTier] = useState<number | null>(null);
+  const perfStateRef = useRef(perfState);
+  perfStateRef.current = perfState;
+
+  const handleChangeStreamLockProfile = useCallback(
+    (profile: StreamLockProfile) => {
+      setStreamLockProfile(profile);
+      engine.setStreamLockProfile(profile);
+    },
+    [engine]
+  );
+
   const [sareState, setSareState] = useState<SAREState>(() => createInitialSAREState());
   const [sareSpeakerMeters, setSareSpeakerMeters] = useState<SpeakerLiveMeter[]>([]);
+  const [limiterStats, setLimiterStats] = useState<{
+    reductionDb: number;
+    clippedSamples: number;
+    isLookaheadWorklet: boolean;
+  }>({ reductionDb: 0, clippedSamples: 0, isLookaheadWorklet: false });
+
+  const handleToggleEnginePower = useCallback(() => {
+    setEnginePowered((prev) => {
+      const next = !prev;
+      if (next) setIsBypassed(false);
+      engine.setEnginePowered(next);
+      return next;
+    });
+  }, [engine]);
+
+  const handleChangeABCompareMode = useCallback(
+    (mode: ABCompareMode) => {
+      setAbCompareMode(mode);
+      engine.setABCompareMode(mode);
+    },
+    [engine]
+  );
+
+  const handleToggleMonoCheck = useCallback(() => {
+    setMonoCheck((prev) => {
+      const next = !prev;
+      engine.setMonoCheck(next);
+      return next;
+    });
+  }, [engine]);
+
+  const handleChangeQuantumPerfMode = useCallback((mode: QuantumPerformanceMode) => {
+    setQuantumPerfMode(mode);
+    const quality = mode === 'lite' ? 'performance' : mode === 'ultra' ? 'ultra' : 'studio';
+    setSareState((prev) => (prev.quality === quality ? prev : { ...prev, quality }));
+  }, []);
+
+  const handleLoadCustomBrir = useCallback(
+    async (file: File | null) => {
+      try {
+        const loadedName = await engine.loadCustomBrirFile(file);
+        setSareState((p) => ({ ...p, customBrirName: loadedName }));
+      } catch {
+        setSareState((p) => ({ ...p, customBrirName: null }));
+      }
+    },
+    [engine]
+  );
+
+  // SONORA Acoustic Intelligence (SAI) Command Center state
+  const [saiState, setSaiState] = useState<SAIState>(() => createInitialSAIState(SPEAKER_ORDER));
+
+  const handleChangeSaiState = useCallback((next: SAIState) => {
+    setSaiState((prev) => {
+      if (next.soundDna !== prev.soundDna) saveSoundDNA(next.soundDna);
+      if (next.ratedConfigs !== prev.ratedConfigs) saveRatedConfigs(next.ratedConfigs);
+      return next;
+    });
+  }, []);
 
   const sareSeats = useMemo(() => generate63Seats(sareState.hall), [sareState.hall]);
   const sareAcoustics = useMemo(() => {
@@ -414,24 +518,76 @@ export default function App() {
     engine.setSAREState(sareState);
   }, [engine, sareState]);
 
-  // Smooth ~18Hz metering & playback progress loop
+  // Adaptive metering & playback progress loop (scales refresh rate via StreamLock Performance Tier)
+  const targetMeterHz =
+    pureAudioMode || !enginePowered || isBypassed
+      ? 4.5
+      : activeTab === 'quantum'
+        ? Math.min(5, perfState.meterRefreshHz)
+        : perfState.meterRefreshHz;
+  const meterIntervalMs = Math.max(50, Math.round(1000 / Math.max(4, targetMeterHz)));
+
   useEffect(() => {
     const id = window.setInterval(() => {
-      const m = engine.readMeters();
-      setMeters(m);
-      if (activeTab === 'spatial') {
-        const spkMeters = engine.readSARESpeakerMeters();
-        if (spkMeters.length > 0) setSareSpeakerMeters(spkMeters);
+      if (document.hidden) return;
+      if (!pureAudioMode) {
+        const m = engine.readMeters();
+        setMeters(m);
+      }
+      const abStatus = engine.getTrueABStatus();
+      setLoudnessMatchTrimDb(abStatus.loudnessMatchTrimDb);
+      setDspSuspended(abStatus.dspSuspended);
+      if ((activeTab === 'spatial' || activeTab === 'quantum') && abStatus.isWetActive) {
+        if (activeTab === 'spatial') {
+          const spkMeters = engine.readSARESpeakerMeters();
+          if (spkMeters.length > 0) setSareSpeakerMeters(spkMeters);
+        }
+        setLimiterStats(engine.getLimiterStats());
       }
       if (inputMode === 'demo' || inputMode === 'file' || inputMode === 'direct') {
         setPlaybackPos(engine.getPlaybackPosition());
       }
-    }, 55);
+    }, meterIntervalMs);
     return () => window.clearInterval(id);
-  }, [engine, inputMode, activeTab]);
+  }, [engine, inputMode, activeTab, pureAudioMode, meterIntervalMs]);
+
+  // Lightweight main-thread frame-delta monitor driving StreamLock Audio-First Tiers 0..4
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+    let lastPushTs = lastTs;
+    const monitor = (now: number) => {
+      rafId = requestAnimationFrame(monitor);
+      if (document.hidden) {
+        lastTs = now;
+        return;
+      }
+      const dt = now - lastTs;
+      lastTs = now;
+      const next = engine.recordMainThreadFrameDelta(dt);
+      const prev = perfStateRef.current;
+      if (
+        next.tier !== prev.tier ||
+        (now - lastPushTs >= 1200 &&
+          (Math.abs(next.avgFrameDeltaMs - prev.avgFrameDeltaMs) >= 1.5 ||
+            next.longFrameCount !== prev.longFrameCount))
+      ) {
+        lastPushTs = now;
+        setPerfState(next);
+        if (next.tier < 3) {
+          setForceShow3D(false);
+        }
+      }
+    };
+    rafId = requestAnimationFrame(monitor);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, engine]);
 
   // Continuous AI Auto-EQ real-time FFT spectral classification & smooth 32-band morphing
+  // Paused automatically when Master Engine is OFF / bypassed to save CPU
   useEffect(() => {
+    if (!enginePowered || isBypassed) return;
     if (!autoEq.enabled && activeTab !== 'eq32') return;
     const id = window.setInterval(() => {
       const rawFreq = engine.readRawFrequencyData();
@@ -473,7 +629,7 @@ export default function App() {
       }
     }, 180);
     return () => window.clearInterval(id);
-  }, [engine, autoEq.enabled, activeTab]);
+  }, [engine, autoEq.enabled, activeTab, enginePowered, isBypassed]);
 
   // Recording elapsed timer
   useEffect(() => {
@@ -485,16 +641,18 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [isRecording]);
 
-  // Keyboard shortcuts: Space play/pause, B raw/enhanced A/B
+  // Keyboard shortcuts: Space play/pause, B instant True A/B Master Engine ON/OFF
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
       if (e.code === 'Space' && (inputMode === 'demo' || inputMode === 'file' || inputMode === 'direct')) {
         e.preventDefault();
         void handleTogglePlay();
-      } else if (e.key.toLowerCase() === 'b' && !e.metaKey && !e.ctrlKey) {
-        handleToggleBypass();
+      } else if (e.key.toLowerCase() === 'b' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        handleToggleEnginePower();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -549,6 +707,53 @@ export default function App() {
       setActivePresetId(presetId);
     },
     [engine]
+  );
+
+  const handleLoadQuantumScene = useCallback(
+    (scene: QuantumSceneSnapshot) => {
+      const cleanDsp = sanitizeDSPParams(scene.dspParams);
+      setAutoEq((prev) => ({ ...prev, enabled: false }));
+      setParams(cleanDsp);
+      engine.updateParams(cleanDsp);
+      setSareState({
+        ...scene.sareState,
+        selectedSeatId: sareState.selectedSeatId,
+        selectedSpeakerId: sareState.selectedSpeakerId,
+        quality:
+          quantumPerfMode === 'lite'
+            ? 'performance'
+            : quantumPerfMode === 'ultra'
+              ? 'ultra'
+              : 'studio',
+      });
+      setSaiState((prev) => ({
+        ...prev,
+        synthModules: scene.synthModules.map((m) => ({ ...m })),
+        routingMatrix: { ...scene.routingMatrix },
+        speakerPermissions: { ...scene.speakerPermissions },
+        globalLocks: { ...scene.globalLocks },
+        currentObjective: `${scene.name} — ${scene.tagline}`,
+      }));
+      engine.setSAISynthModules(scene.synthModules);
+      engine.setSAIRoutingMatrix(scene.routingMatrix);
+      setActivePresetName(scene.name);
+      setActivePresetId(scene.id);
+      if (isBypassed || !enginePowered) {
+        setEnginePowered(true);
+        setIsBypassed(false);
+        engine.setEnginePowered(true);
+      }
+      showNotice(`Loaded Quantum Scene: ${scene.name}`);
+    },
+    [
+      engine,
+      sareState.selectedSeatId,
+      sareState.selectedSpeakerId,
+      quantumPerfMode,
+      isBypassed,
+      enginePowered,
+      showNotice,
+    ]
   );
 
   const applyVaultPresetInternal = useCallback(
@@ -1089,6 +1294,11 @@ export default function App() {
       };
 
       setAiResult(analysis);
+      engine.setAiUpdateStatus(
+        autoApplyAI
+          ? `AI Mastering applied: ${analysis.presetName}`
+          : `AI Mastering ready: ${analysis.presetName}`
+      );
       if (autoApplyAI) {
         setAutoEq((prev) => ({ ...prev, enabled: false }));
         setParamsBeforeAI({ ...paramsRef.current, eq32: [...paramsRef.current.eq32] });
@@ -1100,7 +1310,9 @@ export default function App() {
         showNotice(`Applied AI Master: ${analysis.presetName}`);
       }
     } catch (err: unknown) {
-      setAiError(err instanceof Error ? err.message : 'Unable to complete AI analysis.');
+      const errMsg = err instanceof Error ? err.message : 'Unable to complete AI analysis.';
+      setAiError(errMsg);
+      engine.setAiUpdateStatus(`AI Mastering error: ${errMsg}`);
     } finally {
       setCapturePhase('idle');
     }
@@ -1287,14 +1499,16 @@ export default function App() {
               SONORA
             </span>
             <span className="hidden lg:inline text-[10px] font-mono font-normal tracking-[0.2em] text-[#D9B36C]/80 uppercase">
-              Acoustic Reality · SARE 1.0
+              HyperAcoustic 2.0
             </span>
           </a>
 
           <nav className="hidden md:flex items-center gap-1 p-1 rounded-xl glass-well text-[12.5px] font-medium overflow-x-auto no-scrollbar">
             {(
               [
+                ['quantum', 'Quantum Console'],
                 ['console', 'Console'],
+                ['sai', 'Acoustic Intelligence'],
                 ['visuals', 'Visuals'],
                 ['eq32', '32-Band EQ'],
                 ['spatial', 'SARE 3D Cinema'],
@@ -1320,7 +1534,84 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            {/* SONORA True A/B — Hear the Difference (Global Master Power Switch) */}
+            <div
+              className="flex items-center gap-2 pl-1.5 pr-2 py-1 rounded-2xl glass-well border border-white/10"
+              title="SONORA True A/B — Hear the Difference (Shortcut: B)"
+            >
+              <button
+                type="button"
+                aria-pressed={enginePowered && !isBypassed}
+                aria-label={
+                  enginePowered && !isBypassed
+                    ? 'Master Audio Engine ON — With Sonora. Press to bypass.'
+                    : 'Master Audio Engine OFF — Without Sonora. Press to enable.'
+                }
+                onClick={handleToggleEnginePower}
+                className="flex items-center gap-2 group focus:outline-none"
+              >
+                <span
+                  className={`w-8 h-8 rounded-full flex items-center justify-center border transition-all duration-200 shrink-0 ${
+                    enginePowered && !isBypassed
+                      ? 'border-[#E6C580] bg-gradient-to-b from-[#E6C580]/35 to-[#B48A3E]/25 text-[#FFF3D1] shadow-[0_0_16px_rgba(217,179,108,0.48),inset_0_1px_0_rgba(255,248,225,0.45)]'
+                      : 'border-white/20 bg-white/[0.06] text-[#9A958B] shadow-none'
+                  }`}
+                >
+                  <Power className="w-4 h-4" />
+                </span>
+                <span className="hidden sm:flex flex-col items-start leading-tight text-left">
+                  <span
+                    className={`text-[8.5px] font-mono font-semibold tracking-[0.14em] uppercase ${
+                      enginePowered && !isBypassed ? 'text-[#E6C580]' : 'text-[#8F8A80]'
+                    }`}
+                  >
+                    {enginePowered && !isBypassed ? 'ENGINE ACTIVE' : 'ENGINE BYPASSED'}
+                  </span>
+                  <span className="text-[11px] font-medium text-[#F4F1EA] inline-flex items-center gap-1">
+                    {enginePowered && !isBypassed ? 'With Sonora' : 'Without Sonora'}
+                    <kbd className="hidden xl:inline px-1 py-px text-[9px] font-mono rounded bg-white/10 text-[#C8C3B8] border border-white/10">
+                      B
+                    </kbd>
+                  </span>
+                </span>
+              </button>
+
+              {/* Loudness Matched vs Actual Output (Fair A/B Comparison) */}
+              <div className="hidden lg:flex items-center p-0.5 rounded-lg bg-black/40 border border-white/10 text-[9.5px] font-mono">
+                <button
+                  type="button"
+                  onClick={() => handleChangeABCompareMode('loudness-matched')}
+                  title={`Match perceived loudness between original and Sonora audio (current trim: ${loudnessMatchTrimDb >= 0 ? '+' : ''}${loudnessMatchTrimDb.toFixed(1)} dB)`}
+                  className={`px-1.5 py-0.5 rounded transition-colors ${
+                    abCompareMode === 'loudness-matched'
+                      ? 'bg-[#D9B36C]/25 text-[#F7E3B5] border border-[#D9B36C]/40'
+                      : 'text-[#8F8A80] hover:text-[#E4DFD4] border border-transparent'
+                  }`}
+                >
+                  Matched
+                  {abCompareMode === 'loudness-matched' && Math.abs(loudnessMatchTrimDb) >= 0.1 && (
+                    <span className="ml-1 opacity-80">
+                      {loudnessMatchTrimDb >= 0 ? '+' : ''}
+                      {loudnessMatchTrimDb.toFixed(1)}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleChangeABCompareMode('actual-output')}
+                  title="Compare original and Sonora at their configured actual output levels"
+                  className={`px-1.5 py-0.5 rounded transition-colors ${
+                    abCompareMode === 'actual-output'
+                      ? 'bg-white/15 text-[#F4F1EA] border border-white/25'
+                      : 'text-[#8F8A80] hover:text-[#E4DFD4] border border-transparent'
+                  }`}
+                >
+                  Actual
+                </button>
+              </div>
+            </div>
+
             <button
               type="button"
               onClick={() => void handleTogglePlay()}
@@ -1332,10 +1623,10 @@ export default function App() {
             <button
               type="button"
               onClick={() => setExportOpen(true)}
-              className="gold-btn px-3.5 sm:px-4.5 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-[12px] font-semibold tracking-wide whitespace-nowrap shrink-0"
+              className="gold-btn px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-[12px] font-semibold tracking-wide whitespace-nowrap shrink-0"
             >
-              <span className="sm:hidden">Export WAV</span>
-              <span className="hidden sm:inline">Export Cinematic WAV</span>
+              <span className="sm:hidden">Export</span>
+              <span className="hidden sm:inline">Export WAV</span>
             </button>
           </div>
         </div>
@@ -1509,35 +1800,75 @@ export default function App() {
               </button>
             </div>
 
-            {/* Master A/B Toggle: Original Bypass vs Enhanced SARE 3D */}
-            <div className="flex items-center gap-1 p-1 rounded-xl glass-well w-full sm:w-auto">
+            {/* SONORA True A/B — Hear the Difference (Synced Transport Bar Strip) */}
+            <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
+              <div className="flex items-center gap-1 p-1 rounded-xl glass-well flex-1 sm:flex-none">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEnginePowered(false);
+                    setIsBypassed(true);
+                    engine.setEnginePowered(false);
+                  }}
+                  className={`flex-1 sm:flex-none px-3 py-1.5 rounded-lg text-[11px] sm:text-[12px] font-medium transition-all whitespace-nowrap shrink-0 ${
+                    isBypassed || !enginePowered
+                      ? 'bg-white/[0.14] border border-white/25 text-[#F4F1EA]'
+                      : 'text-[#9A958B] border border-transparent hover:text-[#F4F1EA]'
+                  }`}
+                >
+                  Without Sonora
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEnginePowered(true);
+                    setIsBypassed(false);
+                    engine.setEnginePowered(true);
+                  }}
+                  className={`flex-1 sm:flex-none px-3 py-1.5 rounded-lg text-[11px] sm:text-[12px] font-semibold transition-all whitespace-nowrap shrink-0 ${
+                    !isBypassed && enginePowered
+                      ? 'gold-btn'
+                      : 'text-[#9A958B] border border-transparent hover:text-[#F4F1EA]'
+                  }`}
+                >
+                  With Sonora
+                </button>
+              </div>
+
               <button
                 type="button"
-                onClick={() => {
-                  setIsBypassed(true);
-                  engine.setBypass(true);
-                }}
-                className={`flex-1 sm:flex-none px-3 py-1.5 rounded-lg text-[11px] sm:text-[12px] font-medium transition-all whitespace-nowrap shrink-0 ${
-                  isBypassed
-                    ? 'bg-[#7B95B2]/25 border border-[#7B95B2]/45 text-[#E5EFFA]'
-                    : 'text-[#9A958B] border border-transparent hover:text-[#F4F1EA]'
-                }`}
+                onClick={() =>
+                  handleChangeABCompareMode(
+                    abCompareMode === 'loudness-matched' ? 'actual-output' : 'loudness-matched'
+                  )
+                }
+                title="SONORA True A/B comparison mode: toggle between Loudness Matched (fair evaluation) and Actual Output"
+                className="lg:hidden px-2.5 py-1.5 rounded-xl text-[10.5px] font-mono glass-chip border border-white/15 text-[#E4DFD4] whitespace-nowrap shrink-0"
               >
-                Original Bypass
+                {abCompareMode === 'loudness-matched' ? 'Loudness Matched' : 'Actual Output'}
               </button>
+
+              {dspSuspended && (
+                <span
+                  title="Sonora DSP chain disconnected while bypassed to reduce CPU usage"
+                  className="px-2 py-1 rounded-lg text-[10px] font-mono border border-white/10 bg-black/35 text-[#9F9A90] whitespace-nowrap"
+                >
+                  DSP Idle
+                </span>
+              )}
+
               <button
                 type="button"
-                onClick={() => {
-                  setIsBypassed(false);
-                  engine.setBypass(false);
-                }}
-                className={`flex-1 sm:flex-none px-3 py-1.5 rounded-lg text-[11px] sm:text-[12px] font-semibold transition-all whitespace-nowrap shrink-0 ${
-                  !isBypassed
-                    ? 'gold-btn'
-                    : 'text-[#9A958B] border border-transparent hover:text-[#F4F1EA]'
+                aria-pressed={pureAudioMode}
+                onClick={() => setPureAudioMode((v) => !v)}
+                title="Disable nonessential 3D & canvas visual rendering while preserving full audio quality"
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium border transition-all whitespace-nowrap shrink-0 ${
+                  pureAudioMode
+                    ? 'border-[#eed091]/65 bg-[#d4af65]/20 text-[#fae7b5]'
+                    : 'glass-chip text-[#b5aa95] hover:text-[#f4e8cd]'
                 }`}
               >
-                Enhanced SARE 3D
+                {pureAudioMode ? 'Pure Audio: ON' : 'Pure Audio'}
               </button>
             </div>
           </div>
@@ -1545,13 +1876,44 @@ export default function App() {
           {/* Contextual Source Bar */}
           <div className="pt-3 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-4 text-[12px]">
             {inputMode === 'direct' && (
-              <DirectStreamPanel
-                activeTrack={directTrack}
-                isPlaying={isPlaying}
-                isLoadingTrack={isLoadingDirect}
-                onPlayTrack={(track, queue) => void handlePlayDirectTrack(track, queue)}
-                onTogglePlayPause={() => void handleTogglePlay()}
-              />
+              <div className="flex flex-col gap-2.5 w-full">
+                <DirectStreamPanel
+                  activeTrack={directTrack}
+                  isPlaying={isPlaying}
+                  isLoadingTrack={isLoadingDirect}
+                  onPlayTrack={(track, queue) => void handlePlayDirectTrack(track, queue)}
+                  onTogglePlayPause={() => void handleTogglePlay()}
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06] text-[11px]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-[#D9B36C]">
+                      <ShieldCheck className="w-3.5 h-3.5" /> StreamLock Buffer
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[#0E1014] border border-white/10 font-mono text-[10px]">
+                      {(
+                        ['automatic', 'low-latency', 'balanced', 'ultra-smooth'] as StreamLockProfile[]
+                      ).map((id) => (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => handleChangeStreamLockProfile(id)}
+                          title={STREAMLOCK_PROFILES[id].description}
+                          className={`px-2 py-0.5 rounded transition-colors whitespace-nowrap ${
+                            streamLockProfile === id
+                              ? 'bg-[#D9B36C]/25 text-[#F7E3B5] border border-[#D9B36C]/45'
+                              : 'text-[#8F8A80] border border-transparent hover:text-[#F4F1EA]'
+                          }`}
+                        >
+                          {STREAMLOCK_PROFILES[id].shortLabel}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <span className="text-[10.5px] font-mono text-[#9F9A90]">
+                    {STREAMLOCK_PROFILES[streamLockProfile].avSyncNote}
+                  </span>
+                </div>
+              </div>
             )}
 
             {inputMode === 'demo' && (
@@ -1688,53 +2050,85 @@ export default function App() {
             )}
 
             {inputMode === 'stream' && (
-              <div className="flex flex-wrap items-center justify-between gap-4 w-full">
-                <div className="flex flex-wrap items-center gap-2 text-[#A49F95] min-w-0">
-                  {streamLabel ? (
-                    <>
-                      <span className="text-[#F4F1EA] font-medium truncate max-w-[340px]">
-                        {streamLabel}
+              <div className="flex flex-col gap-2.5 w-full">
+                <div className="flex flex-wrap items-center justify-between gap-4 w-full">
+                  <div className="flex flex-wrap items-center gap-2 text-[#A49F95] min-w-0">
+                    {streamLabel ? (
+                      <>
+                        <span className="text-[#F4F1EA] font-medium truncate max-w-[340px]">
+                          {streamLabel}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-[#48B884]">Live audio routed into DSP (video muted)</span>
+                      </>
+                    ) : (
+                      <span>
+                        Pick a Chrome/Edge tab (YouTube Music, JioSaavn, Spotify) and toggle{' '}
+                        <span className="text-[#F4F1EA] font-medium">Also share tab audio</span> ON.
                       </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="text-[#48B884]">Live audio routed into DSP (video muted)</span>
-                    </>
-                  ) : (
-                    <span>
-                      Pick a Chrome/Edge tab (YouTube Music, JioSaavn, Spotify) and toggle{' '}
-                      <span className="text-[#F4F1EA] font-medium">Also share tab audio</span> ON.
+                    )}
+                    {typeof window !== 'undefined' && window.self !== window.top && (
+                      <a
+                        href={window.location.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1 rounded-lg glass-chip border-[#D9B36C]/35 text-[#F1D79E] text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                      >
+                        <span>Open in Full Tab</span>
+                        <ArrowUpRight className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2.5 min-w-[180px]">
+                    <span className="text-[#88909E] shrink-0">Input trim</span>
+                    <input
+                      type="range"
+                      min={-18}
+                      max={18}
+                      step={0.5}
+                      value={inputTrimDb}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setInputTrimDb(v);
+                        engine.setInputTrimDb(v);
+                      }}
+                      className="studio-fader"
+                      style={{ '--fader-pct': `${((inputTrimDb + 18) / 36) * 100}%`, '--fader-color': '#E5A93B' } as React.CSSProperties}
+                    />
+                    <span className="font-mono tabular-nums text-[#ECEEF2] w-12 text-right">
+                      {inputTrimDb > 0 ? `+${inputTrimDb.toFixed(1)}` : inputTrimDb.toFixed(1)} dB
                     </span>
-                  )}
-                  {typeof window !== 'undefined' && window.self !== window.top && (
-                    <a
-                      href={window.location.href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-2.5 py-1 rounded-lg glass-chip border-[#D9B36C]/35 text-[#F1D79E] text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-                    >
-                      <span>Open in Full Tab</span>
-                      <ArrowUpRight className="w-3 h-3" />
-                    </a>
-                  )}
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2.5 min-w-[180px]">
-                  <span className="text-[#88909E] shrink-0">Input trim</span>
-                  <input
-                    type="range"
-                    min={-18}
-                    max={18}
-                    step={0.5}
-                    value={inputTrimDb}
-                    onChange={(e) => {
-                      const v = parseFloat(e.target.value);
-                      setInputTrimDb(v);
-                      engine.setInputTrimDb(v);
-                    }}
-                    className="studio-fader"
-                    style={{ '--fader-pct': `${((inputTrimDb + 18) / 36) * 100}%`, '--fader-color': '#E5A93B' } as React.CSSProperties}
-                  />
-                  <span className="font-mono tabular-nums text-[#ECEEF2] w-12 text-right">
-                    {inputTrimDb > 0 ? `+${inputTrimDb.toFixed(1)}` : inputTrimDb.toFixed(1)} dB
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06] text-[11px]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider text-[#D9B36C]">
+                      <ShieldCheck className="w-3.5 h-3.5" /> StreamLock Buffer
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[#0E1014] border border-white/10 font-mono text-[10px]">
+                      {(
+                        ['automatic', 'low-latency', 'balanced', 'ultra-smooth'] as StreamLockProfile[]
+                      ).map((id) => (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => handleChangeStreamLockProfile(id)}
+                          title={STREAMLOCK_PROFILES[id].description}
+                          className={`px-2 py-0.5 rounded transition-colors whitespace-nowrap ${
+                            streamLockProfile === id
+                              ? 'bg-[#D9B36C]/25 text-[#F7E3B5] border border-[#D9B36C]/45'
+                              : 'text-[#8F8A80] border border-transparent hover:text-[#F4F1EA]'
+                          }`}
+                        >
+                          {STREAMLOCK_PROFILES[id].shortLabel}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <span className="text-[10.5px] font-mono text-[#9F9A90]">
+                    {STREAMLOCK_PROFILES[streamLockProfile].avSyncNote}
                   </span>
                 </div>
               </div>
@@ -1848,6 +2242,26 @@ export default function App() {
             </p>
           )}
         </section>
+
+        {perfState.userNotice && dismissedTierNoticeTier !== perfState.tier && (
+          <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2 flex items-center justify-between gap-3 text-[11.5px] text-amber-100">
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="w-4 h-4 text-amber-300 shrink-0" />
+              <span className="font-mono text-[10px] uppercase tracking-wider text-amber-300 shrink-0">
+                Tier {perfState.tier}
+              </span>
+              <span className="truncate">{perfState.userNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDismissedTierNoticeTier(perfState.tier)}
+              aria-label="Dismiss adaptive performance notice"
+              className="p-1 text-amber-200/80 hover:text-amber-100 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Primary Focal Anchor: Interactive 3D Cinema Soundstage & Real-Time Acoustic Analyzer */}
         <section
@@ -1966,8 +2380,13 @@ export default function App() {
                 acoustics={sareAcoustics}
                 readMeters={readSAREMeters}
                 isPlaying={isPlaying}
-                isEnhanced={!isBypassed}
+                isEnhanced={enginePowered && !isBypassed}
                 compact
+                pureAudioMode={pureAudioMode}
+                perfTier={perfState}
+                forceShow3D={forceShow3D}
+                onForceResume3D={() => setForceShow3D(true)}
+                onTogglePureAudioMode={() => setPureAudioMode((v) => !v)}
                 onSelectSeat={handleSelectSARESeat}
                 onSelectSpeaker={handleSelectSARESpeaker}
                 onMoveSpeaker={handleMoveSARESpeaker}
@@ -1985,7 +2404,7 @@ export default function App() {
                         : 'border-white/15 bg-white/5 text-[#a99d88]'
                     }`}
                   >
-                    SARE 1.0: {sareState.enabled ? 'ON' : 'OFF'}
+                    SARE 2.0: {sareState.enabled ? 'ON' : 'OFF'}
                   </button>
                   <select
                     aria-label="Listening mode"
@@ -2020,6 +2439,7 @@ export default function App() {
               isBypassed={isBypassed}
               isActive={isPlaying}
               showRawOverlay={showRawOverlay}
+              perfTier={perfState}
             />
           )}
 
@@ -2660,6 +3080,7 @@ export default function App() {
                 : undefined
             }
             onSyncVisualToSong={handleSyncVisualToSong}
+            perfTier={perfState}
           />
         )}
 
@@ -2682,6 +3103,85 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'quantum' && (
+          <QuantumConsole
+            engine={engine}
+            sareState={sareState}
+            acoustics={sareAcoustics}
+            dspParams={params}
+            saiState={saiState}
+            meters={meters}
+            limiterStats={limiterStats}
+            isPlaying={isPlaying}
+            enginePowered={enginePowered}
+            isBypassed={isBypassed}
+            abCompareMode={abCompareMode}
+            loudnessMatchTrimDb={loudnessMatchTrimDb}
+            isMonitorMuted={isMonitorMuted}
+            monoCheck={monoCheck}
+            pureAudioMode={pureAudioMode}
+            performanceMode={quantumPerfMode}
+            streamLockProfile={streamLockProfile}
+            onChangeStreamLockProfile={handleChangeStreamLockProfile}
+            perfTier={perfState}
+            onChangePerformanceMode={handleChangeQuantumPerfMode}
+            onToggleEnginePowered={handleToggleEnginePower}
+            onChangeABCompareMode={handleChangeABCompareMode}
+            onToggleBypass={handleToggleBypass}
+            onToggleMonitorMute={handleToggleMonitorMute}
+            onToggleMonoCheck={handleToggleMonoCheck}
+            onTogglePureAudioMode={() => setPureAudioMode((v) => !v)}
+            onChangeSareState={setSareState}
+            onChangeDspParams={(next) => {
+              const clean = sanitizeDSPParams(next);
+              setParams(clean);
+              engine.updateParams(clean);
+            }}
+            onChangeSaiState={handleChangeSaiState}
+            onLoadQuantumScene={handleLoadQuantumScene}
+            onSelectSeat={handleSelectSARESeat}
+            onOpenFull3D={() => setActiveTab('spatial')}
+          />
+        )}
+
+        {activeTab === 'sai' && (
+          <AcousticCommandCenter
+            engine={engine}
+            sareState={sareState}
+            acoustics={sareAcoustics}
+            dspParams={params}
+            saiState={saiState}
+            meters={meters}
+            limiterStats={{
+              reductionDb: limiterStats.reductionDb,
+              clipped: limiterStats.clippedSamples,
+              isLookahead: limiterStats.isLookaheadWorklet,
+            }}
+            isPlaying={isPlaying}
+            isEnhanced={enginePowered && !isBypassed}
+            enginePowered={enginePowered}
+            pureAudioMode={pureAudioMode}
+            streamLockProfile={streamLockProfile}
+            onChangeStreamLockProfile={handleChangeStreamLockProfile}
+            perfTier={perfState}
+            forceShow3D={forceShow3D}
+            onForceResume3D={() => setForceShow3D(true)}
+            onToggleEnginePowered={handleToggleEnginePower}
+            onTogglePureAudioMode={() => setPureAudioMode((v) => !v)}
+            onChangeSareState={setSareState}
+            onChangeDspParams={(next) => {
+              const clean = sanitizeDSPParams(next);
+              setParams(clean);
+              engine.updateParams(clean);
+            }}
+            onChangeSaiState={handleChangeSaiState}
+            onSelectSeat={handleSelectSARESeat}
+            onMoveSpeaker={handleMoveSARESpeaker}
+            onChangeCameraMode={handleChangeSARECamera}
+            onToggleViz={handleToggleSAREViz}
+          />
+        )}
+
         {activeTab === 'spatial' && (
           <div className="flex flex-col gap-4 sm:gap-5">
             <CinemaAuditorium3D
@@ -2689,7 +3189,12 @@ export default function App() {
               acoustics={sareAcoustics}
               readMeters={readSAREMeters}
               isPlaying={isPlaying}
-              isEnhanced={!isBypassed}
+              isEnhanced={enginePowered && !isBypassed}
+              pureAudioMode={pureAudioMode}
+              perfTier={perfState}
+              forceShow3D={forceShow3D}
+              onForceResume3D={() => setForceShow3D(true)}
+              onTogglePureAudioMode={() => setPureAudioMode((v) => !v)}
               onSelectSeat={handleSelectSARESeat}
               onSelectSpeaker={handleSelectSARESpeaker}
               onMoveSpeaker={handleMoveSARESpeaker}
@@ -2700,6 +3205,9 @@ export default function App() {
               state={sareState}
               acoustics={sareAcoustics}
               speakerMeters={sareSpeakerMeters}
+              isPlaying={isPlaying}
+              limiterStats={limiterStats}
+              onLoadCustomBrir={handleLoadCustomBrir}
               onChangeState={setSareState}
               onApplyListeningMode={handleApplyListeningMode}
             />
@@ -2931,10 +3439,12 @@ export default function App() {
         aria-label="Primary mobile navigation"
         className="md:hidden fixed bottom-0 inset-x-0 z-30 glass-bar border-t pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="grid grid-cols-6 h-14">
+        <div className="grid grid-cols-8 h-14">
           {(
             [
+              ['quantum', 'Quantum', Cpu],
               ['console', 'Console', SlidersHorizontal],
+              ['sai', 'AI Lab', Brain],
               ['visuals', 'Visuals', Activity],
               ['eq32', 'EQ', BarChart3],
               ['spatial', '3D', Headphones],

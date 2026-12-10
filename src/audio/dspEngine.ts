@@ -17,8 +17,25 @@ import { generateDemoMusicBuffer } from './demoSynth';
 import { generateImpulseResponse } from './impulseResponse';
 import { encodeAudioBufferToWav, encodeCompactMonoWavBase64, encodeStereoToWav } from './wavEncoder';
 import { SAREAcousticEngine, SpeakerLiveMeter } from './sareEngine';
-import { ComputedSpeakerAcoustics, SAREState } from '../types/sare';
+import { ComputedSpeakerAcoustics, SAREState, SpeakerId } from '../types/sare';
 import { createInitialSAREState } from '../data/sarePresets';
+import { SAISynthAndOscEngine } from './saiSynthEngine';
+import {
+  LocalAdaptiveFeatures,
+  OscillatorLabConfig,
+  RoutingMatrixState,
+  SpeakerDetailedTelemetry,
+  SynthModuleConfig,
+  SynthModuleId,
+} from '../types/sai';
+import { extractLocalAdaptiveFeatures } from './saiOptimizer';
+import {
+  AudioFirstPerformanceController,
+  PerformanceTierState,
+  StreamDiagnosticsSnapshot,
+  StreamLockController,
+  StreamLockProfile,
+} from './streamLock';
 
 function dbToGain(db: number): number {
   return Math.pow(10, db / 20);
@@ -26,6 +43,55 @@ function dbToGain(db: number): number {
 
 function gainToDb(gain: number): number {
   return 20 * Math.log10(Math.max(1e-5, gain));
+}
+
+export type ABCompareMode = 'loudness-matched' | 'actual-output';
+
+/**
+ * Computes the fair loudness-matching gain adjustment (in dB) applied to the
+ * wet (Sonora) path so perceived RMS loudness matches the original dry signal.
+ * Clamped to [-12, +4.5] dB so processed audio is never artificially hyped.
+ * Returns 0 when either signal is below -46 dBFS (silence / noise floor).
+ */
+export function computeLoudnessMatchGainDb(dryRmsDb: number, wetRmsDb: number): number {
+  if (!Number.isFinite(dryRmsDb) || !Number.isFinite(wetRmsDb)) return 0;
+  if (dryRmsDb < -46 || wetRmsDb < -46) return 0;
+  const rawDelta = dryRmsDb - wetRmsDb;
+  return Math.max(-12, Math.min(4.5, rawDelta));
+}
+
+export function buildMonoCompatibilityStage(
+  ctx: BaseAudioContext,
+  input: AudioNode,
+  output: AudioNode,
+  enabled: boolean
+): { monoDirectGain: GainNode; monoWetGain: GainNode } {
+  const monoDirectGain = ctx.createGain();
+  monoDirectGain.gain.value = enabled ? 0 : 1;
+  const monoWetGain = ctx.createGain();
+  monoWetGain.gain.value = enabled ? 1 : 0;
+
+  const monoSplit = ctx.createChannelSplitter(2);
+  const monoSumL = ctx.createGain();
+  monoSumL.gain.value = 0.5;
+  const monoSumR = ctx.createGain();
+  monoSumR.gain.value = 0.5;
+  const monoMerge = ctx.createChannelMerger(2);
+
+  input.connect(monoDirectGain);
+  monoDirectGain.connect(output);
+
+  input.connect(monoSplit);
+  monoSplit.connect(monoSumL, 0);
+  monoSplit.connect(monoSumR, 1);
+  monoSumL.connect(monoMerge, 0, 0);
+  monoSumR.connect(monoMerge, 0, 0);
+  monoSumL.connect(monoMerge, 0, 1);
+  monoSumR.connect(monoMerge, 0, 1);
+  monoMerge.connect(monoWetGain);
+  monoWetGain.connect(output);
+
+  return { monoDirectGain, monoWetGain };
 }
 
 function divisionToBeats(div: DelayDivision): number {
@@ -56,26 +122,39 @@ function layoutSurroundSpread(layout: SpeakerLayout): { widthBoost: number; haas
   }
 }
 
+const TUBE_EXCITER_CACHE = new Map<number, Float32Array<ArrayBuffer>>();
+const SUB_HARMONIC_CACHE = new Map<number, Float32Array<ArrayBuffer>>();
+
 function createTubeExciterCurve(drive: number): Float32Array<ArrayBuffer> {
+  const key = Math.max(0, Math.min(100, Math.round(drive * 100)));
+  const cached = TUBE_EXCITER_CACHE.get(key);
+  if (cached) return cached;
+  const d = key / 100;
   const n = 2048;
   const curve = new Float32Array(new ArrayBuffer(n * 4));
-  const k = 1 + drive * 14;
+  const k = 1 + d * 14;
   for (let i = 0; i < n; i++) {
     const x = (i * 2) / n - 1;
-    const asym = x + 0.18 * drive * x * x;
+    const asym = x + 0.18 * d * x * x;
     curve[i] = Math.tanh(asym * k) / Math.tanh(k);
   }
+  TUBE_EXCITER_CACHE.set(key, curve);
   return curve;
 }
 
 function createSubHarmonicCurve(amount: number): Float32Array<ArrayBuffer> {
+  const key = Math.max(0, Math.min(100, Math.round(amount * 100)));
+  const cached = SUB_HARMONIC_CACHE.get(key);
+  if (cached) return cached;
+  const a = key / 100;
   const n = 1024;
   const curve = new Float32Array(new ArrayBuffer(n * 4));
-  const k = 1 + amount * 6;
+  const k = 1 + a * 6;
   for (let i = 0; i < n; i++) {
     const x = (i * 2) / n - 1;
     curve[i] = Math.tanh((x + 0.25 * x * Math.abs(x)) * k) / Math.tanh(k);
   }
+  SUB_HARMONIC_CACHE.set(key, curve);
   return curve;
 }
 
@@ -112,6 +191,10 @@ function setPannerSpherical(
 
 interface DSPChainNodes {
   input: GainNode;
+  preSpatialOut: GainNode; // Clean enhanced stereo signal BEFORE legacy spatial/reverb
+  legacySpatialGate: GainNode; // Gated to 0 when SARE is authoritative
+  legacySpatialOut: GainNode; // Output of legacy reverb/HRTF/Haas path
+  masterIn: GainNode; // Unified post-spatial master stage input (cal -> tone -> balance -> trim -> limiter)
   output: GainNode;
   hp1: BiquadFilterNode;
   hp2: BiquadFilterNode;
@@ -167,12 +250,15 @@ interface DSPChainNodes {
   toneBass: BiquadFilterNode;
   toneTreble: BiquadFilterNode;
   balanceNode: StereoPannerNode | null;
-  // Output & Limiter
+  // Output & True Look-Ahead Peak Limiter (AudioWorklet with fast compressor fallback)
   outputTrim: GainNode;
-  limiter: DynamicsCompressorNode;
+  limiter: AudioWorkletNode | DynamicsCompressorNode;
+  isLookaheadLimiter: boolean;
+  lastExciterKey: number;
+  lastSubKey: number;
 }
 
-function buildDSPChain(
+export function buildDSPChain(
   ctx: BaseAudioContext,
   useWorklet: boolean,
   irCache: Map<Exclude<ReverbEnvironment, 'dry'>, AudioBuffer>
@@ -227,7 +313,7 @@ function buildDSPChain(
   exciterHp.type = 'highpass';
   exciterHp.Q.value = 0.9;
   const exciterShaper = ctx.createWaveShaper();
-  exciterShaper.oversample = '4x';
+  exciterShaper.oversample = 'none';
   exciterShaper.curve = createTubeExciterCurve(0.45);
   const exciterCleanHp = ctx.createBiquadFilter();
   exciterCleanHp.type = 'highpass';
@@ -240,7 +326,7 @@ function buildDSPChain(
   subLp.frequency.value = 115;
   subLp.Q.value = 0.7;
   const subShaper = ctx.createWaveShaper();
-  subShaper.oversample = '2x';
+  subShaper.oversample = 'none';
   subShaper.curve = createSubHarmonicCurve(0.3);
   const subBp = ctx.createBiquadFilter();
   subBp.type = 'bandpass';
@@ -386,13 +472,36 @@ function buildDSPChain(
   calHigh.type = 'highshelf';
   calHigh.frequency.value = 11000;
 
-  // 15. Output Gain Trim & Brickwall Limiter
+  // 15. Output Gain Trim & True 5ms Look-Ahead Peak Limiter (Worklet or fast fallback)
   const outputTrim = ctx.createGain();
-  const limiter = ctx.createDynamicsCompressor();
-  limiter.ratio.value = 20;
-  limiter.knee.value = 1.5;
-  limiter.attack.value = 0.001;
-  limiter.release.value = 0.06;
+  let limiter: AudioWorkletNode | DynamicsCompressorNode;
+  let isLookaheadLimiter = false;
+  if (useWorklet && typeof AudioWorkletNode !== 'undefined') {
+    try {
+      limiter = new AudioWorkletNode(ctx, 'sonora-limiter-processor', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+      isLookaheadLimiter = true;
+    } catch {
+      const fb = ctx.createDynamicsCompressor();
+      fb.threshold.value = -1.0;
+      fb.ratio.value = 20;
+      fb.knee.value = 0.5;
+      fb.attack.value = 0.0008;
+      fb.release.value = 0.06;
+      limiter = fb;
+    }
+  } else {
+    const fb = ctx.createDynamicsCompressor();
+    fb.threshold.value = -1.0;
+    fb.ratio.value = 20;
+    fb.knee.value = 0.5;
+    fb.attack.value = 0.0008;
+    fb.release.value = 0.06;
+    limiter = fb;
+  }
 
   // Wire cleanup serial path
   input.connect(hp1);
@@ -461,14 +570,22 @@ function buildDSPChain(
   echoHp.connect(echoWet);
   echoWet.connect(echoSum);
 
-  // Synthetic IR Reverb
-  echoSum.connect(reverbDry);
+  // Clean pre-spatial bus (Denoise -> De-hum -> Exciter -> Sub -> 32-Band EQ -> Glue Comp -> Vocal M/S -> optional Echo)
+  const preSpatialOut = echoSum;
+
+  // Legacy Spatial Gate (set to 0 when SARE 2.0 is active so legacy reverb/HRTF/Haas process silence only)
+  const legacySpatialGate = ctx.createGain();
+  legacySpatialGate.gain.value = 1;
+  preSpatialOut.connect(legacySpatialGate);
+
+  // Synthetic IR Reverb (legacy path only)
+  legacySpatialGate.connect(reverbDry);
   reverbDry.connect(reverbSum);
-  echoSum.connect(convolver);
+  legacySpatialGate.connect(convolver);
   convolver.connect(reverbWet);
   reverbWet.connect(reverbSum);
 
-  // Boom 3D HRTF Spatializer + Virtual Surround Haas
+  // Boom 3D HRTF Spatializer + Virtual Surround Haas (legacy path only)
   reverbSum.connect(spatialDry);
   spatialDry.connect(spatialSum);
 
@@ -476,7 +593,7 @@ function buildDSPChain(
   panner.connect(spatialWet);
   spatialWet.connect(spatialSum);
 
-  // Cross-fed Haas micro-delay adds authentic surround spaciousness
+  // Cross-fed Haas micro-delay (legacy path only)
   reverbSum.connect(haasSplit);
   haasSplit.connect(haasDelayL, 1); // cross R -> delayed L
   haasSplit.connect(haasDelayR, 0); // cross L -> delayed R
@@ -485,6 +602,9 @@ function buildDSPChain(
   haasMerge.connect(haasLp);
   haasLp.connect(haasGain);
   haasGain.connect(spatialSum);
+
+  // Unified Master Processing Stage (runs ONCE after SARE 2.0 OR legacy spatial)
+  const masterIn = ctx.createGain();
 
   // Poweramp Lossless Tone Shelves & L/R Balance
   const toneBass = ctx.createBiquadFilter();
@@ -495,8 +615,8 @@ function buildDSPChain(
   toneTreble.frequency.value = 8500;
   const balanceNode = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
 
-  // Output Device Calibration -> Tone -> Balance -> Trim -> Limiter -> Output
-  spatialSum.connect(calLow);
+  // Headphone Calibration -> Tone -> Balance -> Trim -> Look-Ahead Peak Limiter -> Output
+  masterIn.connect(calLow);
   calLow.connect(calMid);
   calMid.connect(calHigh);
   calHigh.connect(toneBass);
@@ -512,6 +632,10 @@ function buildDSPChain(
 
   return {
     input,
+    preSpatialOut,
+    legacySpatialGate,
+    legacySpatialOut: spatialSum,
+    masterIn,
     output,
     hp1,
     hp2,
@@ -560,10 +684,13 @@ function buildDSPChain(
     balanceNode,
     outputTrim,
     limiter,
+    isLookaheadLimiter,
+    lastExciterKey: 45,
+    lastSubKey: 30,
   };
 }
 
-function applyParamsToChain(
+export function applyParamsToChain(
   ctx: BaseAudioContext,
   chain: DSPChainNodes,
   params: DSPParams,
@@ -571,7 +698,10 @@ function applyParamsToChain(
   now: number,
   immediate = false,
   skipPannerPos = false,
-  replayGainDb = 0
+  replayGainDb = 0,
+  sareAuthoritative = false,
+  allowCreativeEcho = false,
+  lowOverheadMode = false
 ): void {
   const setParam = (p: AudioParam, value: number, tc = 0.025) => {
     if (immediate) {
@@ -609,16 +739,34 @@ function applyParamsToChain(
 
   setParam(chain.hissShelf.gain, -(params.hissSmooth / 100) * 4.5);
 
-  // Harmonic Exciter (Upscaler)
+  // Harmonic Exciter (Upscaler) — disable oversampling when inactive or under Tier-4 load
   const driveNorm = params.exciterDrive / 100;
+  const driveKey = Math.round(params.exciterDrive);
   setParam(chain.exciterHp.frequency, params.exciterFreq);
   setParam(chain.exciterCleanHp.frequency, Math.min(12000, params.exciterFreq * 1.35));
-  chain.exciterShaper.curve = createTubeExciterCurve(driveNorm);
+  const wantExciterOversample: OverSampleType =
+    !lowOverheadMode && params.exciterDrive > 0.5 ? '4x' : 'none';
+  if (chain.exciterShaper.oversample !== wantExciterOversample) {
+    chain.exciterShaper.oversample = wantExciterOversample;
+  }
+  if (driveKey !== chain.lastExciterKey) {
+    chain.lastExciterKey = driveKey;
+    chain.exciterShaper.curve = createTubeExciterCurve(driveNorm);
+  }
   setParam(chain.exciterGain.gain, driveNorm * 0.42);
 
   // Sub-Harmonic Bass Reconstructor
   const subNorm = params.subHarmonic / 100;
-  chain.subShaper.curve = createSubHarmonicCurve(subNorm);
+  const subKey = Math.round(params.subHarmonic);
+  const wantSubOversample: OverSampleType =
+    !lowOverheadMode && params.subHarmonic > 0.5 ? '2x' : 'none';
+  if (chain.subShaper.oversample !== wantSubOversample) {
+    chain.subShaper.oversample = wantSubOversample;
+  }
+  if (subKey !== chain.lastSubKey) {
+    chain.lastSubKey = subKey;
+    chain.subShaper.curve = createSubHarmonicCurve(subNorm);
+  }
   setParam(chain.subGain.gain, subNorm * 0.34);
 
   // Clarity & Air Shelf
@@ -643,37 +791,41 @@ function applyParamsToChain(
   setParam(chain.compressor.ratio, Math.max(1, compRatio));
 
   // Mid-Side Stereo Width + Vocal Enhancer / Isolator
+  // When SARE 2.0 is authoritative, disable redundant stereo widening & layout boosts so SARE upmix stays phase-clean!
   const vocalNorm = params.vocalEnhance / 100; // -1 to +1
-  const layoutInfo = params.spatialEnabled
-    ? layoutSurroundSpread(params.speakerLayout)
-    : { widthBoost: 1.0, haasMs: 0, haasGain: 0 };
+  const layoutInfo =
+    !sareAuthoritative && params.spatialEnabled
+      ? layoutSurroundSpread(params.speakerLayout)
+      : { widthBoost: 1.0, haasMs: 0, haasGain: 0 };
 
-  let width = (params.stereoWidth / 100) * layoutInfo.widthBoost;
-  let midScale = 1 - Math.max(0, width - 1) * 0.14;
+  let width = sareAuthoritative ? 1.0 : (params.stereoWidth / 100) * layoutInfo.widthBoost;
+  let midScale = sareAuthoritative ? 1.0 : 1 - Math.max(0, width - 1) * 0.14;
 
   if (vocalNorm > 0) {
-    // Isolate / boost center vocals, gently reduce side clutter
-    width *= 1 - vocalNorm * 0.42;
-    midScale *= 1 + vocalNorm * 0.25;
+    width *= 1 - vocalNorm * (sareAuthoritative ? 0.18 : 0.42);
+    midScale *= 1 + vocalNorm * 0.22;
   } else if (vocalNorm < 0) {
-    // Karaoke / dip center vocals
     midScale *= Math.max(0.18, 1 + vocalNorm * 0.78);
   }
 
   setParam(chain.msSideGain.gain, Math.max(0, Math.min(2.2, width)));
   setParam(chain.msMidGain.gain, Math.max(0.15, Math.min(1.6, midScale)));
-  setParam(chain.vocalMidLow.gain, vocalNorm * 4.5);
-  setParam(chain.vocalMidHigh.gain, vocalNorm * 5.2);
+  setParam(chain.vocalMidLow.gain, vocalNorm * 4.2);
+  setParam(chain.vocalMidHigh.gain, vocalNorm * 4.8);
 
-  // Beat-Synced Echo / Delay
+  // Beat-Synced Echo / Delay (optional creative DJ effect: only active under SARE when explicitly allowed)
+  const echoActive = params.echoEnabled && (!sareAuthoritative || allowCreativeEcho);
   const secPerBeat = 60 / Math.max(60, Math.min(180, params.echoBpm));
   const delaySec = Math.min(2.4, Math.max(0.06, secPerBeat * divisionToBeats(params.echoDivision)));
   setParam(chain.echoDelay.delayTime, delaySec, 0.045);
-  setParam(chain.echoFeedback.gain, params.echoEnabled ? (params.echoFeedback / 100) * 0.85 : 0);
-  setParam(chain.echoWet.gain, params.echoEnabled ? (params.echoMix / 100) * 0.78 : 0);
+  setParam(chain.echoFeedback.gain, echoActive ? (params.echoFeedback / 100) * 0.85 : 0);
+  setParam(chain.echoWet.gain, echoActive ? (params.echoMix / 100) * 0.78 : 0);
 
-  // Synthetic IR Convolver Reverb
-  if (params.reverbEnv !== chain.activeReverbEnv) {
+  // Gate legacy spatial/reverb path completely off when SARE 2.0 is authoritative
+  setParam(chain.legacySpatialGate.gain, sareAuthoritative ? 0 : 1, 0.03);
+
+  // Synthetic IR Convolver Reverb (legacy path — bypassed when SARE 2.0 is active)
+  if (!sareAuthoritative && params.reverbEnv !== chain.activeReverbEnv) {
     chain.activeReverbEnv = params.reverbEnv;
     if (params.reverbEnv !== 'dry') {
       let ir = irCache.get(params.reverbEnv);
@@ -684,18 +836,18 @@ function applyParamsToChain(
       chain.convolver.buffer = ir;
     }
   }
-  const revWet = params.reverbEnv === 'dry' ? 0 : (params.reverbMix / 100) * 0.92;
+  const revWet =
+    sareAuthoritative || params.reverbEnv === 'dry' ? 0 : (params.reverbMix / 100) * 0.92;
   setParam(chain.reverbDry.gain, 1 - revWet * 0.35, 0.04);
   setParam(chain.reverbWet.gain, revWet, 0.04);
 
-  // Boom 3D HRTF Spatial Engine
-  const spMix = params.spatialEnabled ? params.spatialMix / 100 : 0;
-  // Boost wet panner makeup slightly to compensate for HRTF distance attenuation
+  // Boom 3D HRTF Spatial Engine (legacy path — bypassed when SARE 2.0 is active)
+  const spMix = !sareAuthoritative && params.spatialEnabled ? params.spatialMix / 100 : 0;
   const depthMakeup = 1 + Math.max(0, params.spatialDepth - 1) * 0.28;
   setParam(chain.spatialDry.gain, 1 - spMix, 0.035);
   setParam(chain.spatialWet.gain, spMix * depthMakeup, 0.035);
 
-  if (!skipPannerPos) {
+  if (!sareAuthoritative && !skipPannerPos) {
     setPannerSpherical(
       chain.panner,
       params.spatialAzimuth,
@@ -706,13 +858,14 @@ function applyParamsToChain(
     );
   }
 
-  // Virtual Surround Haas crossfeed (disabled during 8D Auto-Orbit so orbit focus stays pinpoint)
-  const haasActive = params.spatialEnabled && !params.orbit8DEnabled && layoutInfo.haasGain > 0;
+  // Virtual Surround Haas crossfeed (legacy path — bypassed when SARE 2.0 is active)
+  const haasActive =
+    !sareAuthoritative && params.spatialEnabled && !params.orbit8DEnabled && layoutInfo.haasGain > 0;
   setParam(chain.haasDelayL.delayTime, layoutInfo.haasMs / 1000, 0.04);
   setParam(chain.haasDelayR.delayTime, (layoutInfo.haasMs * 1.18) / 1000, 0.04);
   setParam(chain.haasGain.gain, haasActive ? layoutInfo.haasGain * spMix : 0, 0.04);
 
-  // Output Device Calibration EQ
+  // Unified Post-SARE Master Stage: Headphone Calibration EQ
   const cal = CALIBRATION_PROFILES[params.calibrationDevice] || CALIBRATION_PROFILES.none;
   setParam(chain.calLow.gain, cal.lowDb);
   setParam(chain.calMid.gain, cal.midDb);
@@ -725,11 +878,19 @@ function applyParamsToChain(
     setParam(chain.balanceNode.pan, Math.max(-1, Math.min(1, params.balance)));
   }
 
-  // DVC Preamp + ReplayGain + Output Trim + Concert Mode loudness
+  // Conservative Output Trim + DVC Preamp + ReplayGain
   const rgOffset = params.replayGainEnabled ? replayGainDb : 0;
-  const outDb = params.preampDb + rgOffset + params.outputGainDb + (params.concertMode ? 1.4 : 0);
+  const outDb = params.preampDb + rgOffset + params.outputGainDb + (params.concertMode ? 1.0 : 0);
   setParam(chain.outputTrim.gain, dbToGain(Math.max(-24, Math.min(18, outDb))));
-  setParam(chain.limiter.threshold, params.limiterCeilingDb);
+
+  // True 5ms Look-Ahead Peak Limiter (or fallback compressor)
+  const safeCeiling = Math.max(-12, Math.min(-0.3, params.limiterCeilingDb));
+  if (chain.isLookaheadLimiter && chain.limiter instanceof AudioWorkletNode) {
+    const ceilParam = chain.limiter.parameters.get('ceilingDb');
+    if (ceilParam) setParam(ceilParam, safeCeiling, 0.02);
+  } else if (chain.limiter instanceof DynamicsCompressorNode) {
+    setParam(chain.limiter.threshold, safeCeiling);
+  }
 }
 
 export class SonoraDSPEngine {
@@ -746,22 +907,49 @@ export class SonoraDSPEngine {
   private humGain: GainNode | null = null;
 
   private inputGainNode: GainNode | null = null;
+  private dryLatencyDelay: DelayNode | null = null;
   private dryGain: GainNode | null = null;
+  private wetLoudnessMatchGain: GainNode | null = null;
   private wetGain: GainNode | null = null;
   private masterOut: GainNode | null = null;
+  private monoDirectGain: GainNode | null = null;
+  private monoWetGain: GainNode | null = null;
+  private monoCheckEnabled = false;
+  private safetyLimiter: DynamicsCompressorNode | null = null;
   private monitorGain: GainNode | null = null;
 
   private chain: DSPChainNodes | null = null;
+  private chainInputGate: GainNode | null = null;
   private sare: SAREAcousticEngine | null = null;
+  private saiSynth: SAISynthAndOscEngine | null = null;
+  private musicOscDuckGain: GainNode | null = null;
+  private pendingSynthModules: SynthModuleConfig[] | null = null;
+  private pendingRoutingMatrix: RoutingMatrixState | null = null;
+  private adaptiveByteBuf = new Uint8Array(1024);
+  private adaptivePrevEnergy = { value: 0 };
   private sareDryGain: GainNode | null = null;
   private sareWetGain: GainNode | null = null;
   private sareState: SAREState = createInitialSAREState();
+  private customBrirBuffer: AudioBuffer | null = null;
+  private enginePowered = true;
+  private abCompareMode: ABCompareMode = 'loudness-matched';
+  private loudnessMatchTrimDb = 0;
+  private dryRmsSmoothLin = 0;
+  private wetPreRmsSmoothLin = 0;
+  private dryLatencySec = 0;
+  private dspSuspended = false;
+  private wetConnected = false;
+  private suspendWetTimer: number | null = null;
+  private lastLimiterReductionDb = 0;
+  private totalClippedSamples = 0;
 
   // Analyzers
   public rawAnalyser: AnalyserNode | null = null;
   public enhancedAnalyser: AnalyserNode | null = null;
   private rawAnalyserL: AnalyserNode | null = null;
   private rawAnalyserR: AnalyserNode | null = null;
+  private wetPreMatchAnalyser: AnalyserNode | null = null;
+  private timeBufWetPre = new Float32Array(new ArrayBuffer(512 * 4));
   private outAnalyserL: AnalyserNode | null = null;
   private outAnalyserR: AnalyserNode | null = null;
 
@@ -828,6 +1016,32 @@ export class SonoraDSPEngine {
   private timeBufOutL = new Float32Array(512);
   private timeBufOutR = new Float32Array(512);
 
+  // StreamLock real-time jitter buffer & adaptive scheduler state
+  private streamLockCtrl = new StreamLockController();
+  private perfCtrl = new AudioFirstPerformanceController();
+  private streamLockNode: AudioWorkletNode | null = null;
+  private streamLockMode: 'pass-through' | 'buffered' = 'pass-through';
+  private streamLockTargetMs = 0;
+  private streamLockTelemetry = {
+    occupancySamples: 0,
+    capacitySamples: 16384,
+    underrunCount: 0,
+    overflowCount: 0,
+    avgProcessMs: -1,
+    maxProcessMs: -1,
+    quantumSamples: 128,
+    clockGapCount: 0,
+    bypass: true,
+  };
+  private captureTrackSampleRate: number | null = null;
+  private captureStatus = 'idle';
+  private captureLabel = '';
+  private streamInterruptions = 0;
+  private mainThreadJitterMs = 16.67;
+  private lastAiUpdateStatus = 'Idle — no AI update dispatched yet';
+  private lowOverheadMode = false;
+  private lastPerfEvalMs = 0;
+
   public getSampleRate(): number {
     return this.ctx?.sampleRate ?? 48000;
   }
@@ -859,8 +1073,18 @@ export class SonoraDSPEngine {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = new AudioCtx({ latencyHint: 'interactive' });
+    const ctx = new AudioCtx({ latencyHint: 'balanced' });
     this.ctx = ctx;
+
+    ctx.onstatechange = () => {
+      if (this.ctx !== ctx) return;
+      if ((ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') && this.isPlaying) {
+        this.streamInterruptions += 1;
+        void ctx.resume().catch(() => {
+          // ignore autoplay restriction
+        });
+      }
+    };
 
     // Orient HRTF listener facing -Z (front)
     if (ctx.listener.forwardX) {
@@ -934,6 +1158,40 @@ export class SonoraDSPEngine {
     humOsc1.start();
     humOsc2.start();
 
+    // StreamLock adaptive jitter buffer stage (shared by both Dry and Wet A/B paths)
+    const stabilizedOut = ctx.createGain();
+    if (this.workletLoaded && typeof AudioWorkletNode !== 'undefined') {
+      try {
+        const slNode = new AudioWorkletNode(ctx, 'sonora-streamlock-processor', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        slNode.port.onmessage = (e) => {
+          const d = e.data;
+          if (d?.type === 'streamlock-telemetry') {
+            this.streamLockTelemetry.occupancySamples = Number(d.occupancySamples || 0);
+            this.streamLockTelemetry.capacitySamples = Number(d.capacitySamples || 16384);
+            this.streamLockTelemetry.underrunCount = Number(d.underrunCount || 0);
+            this.streamLockTelemetry.overflowCount = Number(d.overflowCount || 0);
+            this.streamLockTelemetry.avgProcessMs = Number(d.avgProcessMs ?? -1);
+            this.streamLockTelemetry.maxProcessMs = Number(d.maxProcessMs ?? -1);
+            this.streamLockTelemetry.quantumSamples = Number(d.quantumSamples || 128);
+            this.streamLockTelemetry.clockGapCount = Number(d.clockGapCount || 0);
+            this.streamLockTelemetry.bypass = Boolean(d.bypass);
+          }
+        };
+        inputGainNode.connect(slNode);
+        slNode.connect(stabilizedOut);
+        this.streamLockNode = slNode;
+      } catch {
+        this.streamLockNode = null;
+        inputGainNode.connect(stabilizedOut);
+      }
+    } else {
+      inputGainNode.connect(stabilizedOut);
+    }
+
     // Raw analyzers
     const rawAnalyser = ctx.createAnalyser();
     rawAnalyser.fftSize = 2048;
@@ -945,8 +1203,8 @@ export class SonoraDSPEngine {
     const rawAnalyserR = ctx.createAnalyser();
     rawAnalyserR.fftSize = 512;
 
-    inputGainNode.connect(rawAnalyser);
-    inputGainNode.connect(rawSplit);
+    stabilizedOut.connect(rawAnalyser);
+    stabilizedOut.connect(rawSplit);
     rawSplit.connect(rawAnalyserL, 0);
     rawSplit.connect(rawAnalyserR, 1);
 
@@ -966,7 +1224,7 @@ export class SonoraDSPEngine {
         };
         const silentSink = ctx.createGain();
         silentSink.gain.value = 0;
-        inputGainNode.connect(rawTap);
+        stabilizedOut.connect(rawTap);
         rawTap.connect(silentSink);
         silentSink.connect(ctx.destination);
         this.rawTapNode = rawTap;
@@ -989,33 +1247,114 @@ export class SonoraDSPEngine {
       };
     }
 
-    // SONORA Acoustic Reality Engine (SARE 1.0) parallel crossfade bus post-mastering chain
+    if (chain.isLookaheadLimiter && chain.limiter instanceof AudioWorkletNode) {
+      chain.limiter.port.onmessage = (e) => {
+        if (e.data?.type === 'limiter') {
+          this.lastLimiterReductionDb = Number(e.data.reductionDb || 0);
+          if (e.data.clipped > 0) this.totalClippedSamples += Number(e.data.clipped);
+        }
+      };
+    }
+
+    // SONORA HyperAcoustic 2.0 — Authoritative spatial engine wired BEFORE unified master stage
+    // Clean pre-spatial stereo -> (SARE 2.0 OR legacy spatial) -> Unified Master Stage (Cal/Tone/Trim/Look-Ahead Limiter)
     const sare = new SAREAcousticEngine(ctx, this.sareState);
+    if (this.customBrirBuffer) {
+      sare.setCustomBrirBuffer(this.customBrirBuffer);
+    }
+    const sareActive = this.enginePowered && !this.isBypassed && this.sareState.enabled;
+    sare.setActive(sareActive, true);
+
     const sareDryGain = ctx.createGain();
     const sareWetGain = ctx.createGain();
-    const processedBus = ctx.createGain();
     sareDryGain.gain.value = this.sareState.enabled ? 0 : 1;
     sareWetGain.gain.value = this.sareState.enabled ? 1 : 0;
 
-    chain.output.connect(sareDryGain);
-    chain.output.connect(sare.input);
-    sareDryGain.connect(processedBus);
+    // Route clean pre-spatial audio directly into SARE 2.0 (eliminates double spatial processing!)
+    // musicOscDuckGain allows independent test-tone sweeps without mixing music unless requested
+    const musicOscDuckGain = ctx.createGain();
+    musicOscDuckGain.gain.value = 1;
+    chain.preSpatialOut.connect(musicOscDuckGain);
+    musicOscDuckGain.connect(sare.input);
+
+    // Attach shared SONORA Acoustic Intelligence synthesis rack + muted-by-default test oscillator
+    const saiSynth = new SAISynthAndOscEngine(ctx);
+    musicOscDuckGain.connect(saiSynth.input);
+    saiSynth.harmonicsOut.connect(sare.harmonicsInput);
+    saiSynth.ambienceOut.connect(sare.ambienceInput);
+    saiSynth.oscOut.connect(sare.oscInput);
+    if (this.pendingSynthModules) {
+      saiSynth.applySynthModules(this.pendingSynthModules, true);
+    }
+    if (this.pendingRoutingMatrix) {
+      sare.applyRoutingMatrix(this.pendingRoutingMatrix, true);
+    }
+    this.saiSynth = saiSynth;
+    this.musicOscDuckGain = musicOscDuckGain;
+
     sare.output.connect(sareWetGain);
-    sareWetGain.connect(processedBus);
+    sareWetGain.connect(chain.masterIn);
 
-    // Crossfade A/B bypass bus (Original Raw vs Processed + SARE 1.0)
+    // Route legacy spatial output only when SARE is disabled
+    chain.legacySpatialOut.connect(sareDryGain);
+    sareDryGain.connect(chain.masterIn);
+
+    const processedBus = chain.output;
+
+    // SONORA True A/B — Independent Dry (latency-compensated) & Wet (loudness-matched) paths
+    const dryLatencyDelay = ctx.createDelay(0.05);
+    const compSec = chain.isLookaheadLimiter ? 0.005 : 0;
+    dryLatencyDelay.delayTime.value = compSec;
+    this.dryLatencySec = compSec;
+
+    const chainInputGate = ctx.createGain();
+    const useWet = this.enginePowered && !this.isBypassed;
+    chainInputGate.gain.value = useWet ? 1 : 0;
     const dryGain = ctx.createGain();
+    const wetLoudnessMatchGain = ctx.createGain();
+    wetLoudnessMatchGain.gain.value = 1;
     const wetGain = ctx.createGain();
-    dryGain.gain.value = this.isBypassed ? 1 : 0;
-    wetGain.gain.value = this.isBypassed ? 0 : 1;
+    dryGain.gain.value = useWet ? 0 : 1;
+    wetGain.gain.value = useWet ? 1 : 0;
 
-    inputGainNode.connect(dryGain);
-    inputGainNode.connect(chain.input);
-    processedBus.connect(wetGain);
+    // Dry path: Original unprocessed source -> exact look-ahead latency compensation -> dryGain
+    stabilizedOut.connect(dryLatencyDelay);
+    dryLatencyDelay.connect(dryGain);
+
+    // Wet path: Source -> chainInputGate -> DSP Chain -> wetLoudnessMatchGain -> wetGain
+    stabilizedOut.connect(chainInputGate);
+    if (useWet) {
+      chainInputGate.connect(chain.input);
+      processedBus.connect(wetLoudnessMatchGain);
+      this.wetConnected = true;
+      this.dspSuspended = false;
+    } else {
+      this.wetConnected = false;
+      this.dspSuspended = true;
+    }
+    wetLoudnessMatchGain.connect(wetGain);
+
+    // Pre-match wet analyser (measures processedBus before loudness-match trim to avoid feedback)
+    const wetPreMatchAnalyser = ctx.createAnalyser();
+    wetPreMatchAnalyser.fftSize = 512;
+    processedBus.connect(wetPreMatchAnalyser);
 
     const masterOut = ctx.createGain();
     dryGain.connect(masterOut);
     wetGain.connect(masterOut);
+
+    // Shared transparent output safety stage (0 dB gain reduction below -0.3 dBFS)
+    const safetyLimiter = ctx.createDynamicsCompressor();
+    safetyLimiter.threshold.value = -0.3;
+    safetyLimiter.knee.value = 0;
+    safetyLimiter.ratio.value = 20;
+    safetyLimiter.attack.value = 0.001;
+    safetyLimiter.release.value = 0.06;
+
+    // Hardware-style Mono Compatibility Check: true (L+R)*0.5 summing stage before safety limiter
+    const monoStage = buildMonoCompatibilityStage(ctx, masterOut, safetyLimiter, this.monoCheckEnabled);
+    this.monoDirectGain = monoStage.monoDirectGain;
+    this.monoWetGain = monoStage.monoWetGain;
 
     const enhancedAnalyser = ctx.createAnalyser();
     enhancedAnalyser.fftSize = 2048;
@@ -1027,7 +1366,7 @@ export class SonoraDSPEngine {
     outAnalyserL.fftSize = 512;
     const outAnalyserR = ctx.createAnalyser();
     outAnalyserR.fftSize = 512;
-    masterOut.connect(outSplit);
+    safetyLimiter.connect(outSplit);
     outSplit.connect(outAnalyserL, 0);
     outSplit.connect(outAnalyserR, 1);
 
@@ -1047,14 +1386,14 @@ export class SonoraDSPEngine {
             this.recordChunksR.push(e.data.r);
           }
         };
-        masterOut.connect(outTap);
+        safetyLimiter.connect(outTap);
         outTap.connect(monitorGain);
         this.outTapNode = outTap;
       } catch {
-        masterOut.connect(monitorGain);
+        safetyLimiter.connect(monitorGain);
       }
     } else {
-      masterOut.connect(monitorGain);
+      safetyLimiter.connect(monitorGain);
     }
 
     monitorGain.connect(ctx.destination);
@@ -1067,16 +1406,21 @@ export class SonoraDSPEngine {
     this.humOsc2 = humOsc2;
     this.humGain = humGain;
     this.inputGainNode = inputGainNode;
+    this.dryLatencyDelay = dryLatencyDelay;
     this.dryGain = dryGain;
+    this.wetLoudnessMatchGain = wetLoudnessMatchGain;
     this.wetGain = wetGain;
     this.masterOut = masterOut;
+    this.safetyLimiter = safetyLimiter;
     this.monitorGain = monitorGain;
     this.chain = chain;
+    this.chainInputGate = chainInputGate;
     this.sare = sare;
     this.sareDryGain = sareDryGain;
     this.sareWetGain = sareWetGain;
     this.rawAnalyser = rawAnalyser;
     this.enhancedAnalyser = enhancedAnalyser;
+    this.wetPreMatchAnalyser = wetPreMatchAnalyser;
     this.rawAnalyserL = rawAnalyserL;
     this.rawAnalyserR = rawAnalyserR;
     this.outAnalyserL = outAnalyserL;
@@ -1085,15 +1429,34 @@ export class SonoraDSPEngine {
     this.rawFreqBuf = new Float32Array(rawAnalyser.frequencyBinCount);
     this.enhFreqBuf = new Float32Array(enhancedAnalyser.frequencyBinCount);
 
-    applyParamsToChain(ctx, chain, this.params, this.irCache, ctx.currentTime, true);
+    applyParamsToChain(
+      ctx,
+      chain,
+      this.params,
+      this.irCache,
+      ctx.currentTime,
+      true,
+      false,
+      this.getTrackReplayGainDb(),
+      this.sareState.enabled,
+      this.sareState.allowCreativeEcho,
+      this.lowOverheadMode
+    );
     this.updateDegradationNodes();
     this.demoBuffer = generateDemoMusicBuffer(ctx);
+    this.evaluateStreamLock(true);
     this.syncOrbitLoop();
   }
 
   private syncOrbitLoop(): void {
     const shouldRun = Boolean(
-      this.ctx && this.chain && this.params.spatialEnabled && this.params.orbit8DEnabled
+      this.ctx &&
+        this.chain &&
+        this.enginePowered &&
+        !this.isBypassed &&
+        !this.sareState.enabled &&
+        this.params.spatialEnabled &&
+        this.params.orbit8DEnabled
     );
 
     if (shouldRun && this.orbitRafId === null) {
@@ -1176,7 +1539,9 @@ export class SonoraDSPEngine {
         this.ctx.currentTime,
         false,
         this.params.spatialEnabled && this.params.orbit8DEnabled,
-        this.trackReplayGainDb
+        this.trackReplayGainDb,
+        this.sareState.enabled,
+        this.sareState.allowCreativeEcho
       );
     }
 
@@ -1337,7 +1702,28 @@ export class SonoraDSPEngine {
       el.onended = () => {
         if (this.inputMode === 'direct' && !this.mediaIsLive && !this.isLooping) {
           this.isPlaying = false;
+          this.captureStatus = 'ended';
           this.onPlaybackEndedCb?.();
+        }
+      };
+      el.onwaiting = () => {
+        if (this.inputMode === 'direct' && this.isPlaying) {
+          this.streamInterruptions += 1;
+          this.captureStatus = 'buffering';
+          this.evaluateStreamLock();
+        }
+      };
+      el.onstalled = () => {
+        if (this.inputMode === 'direct' && this.isPlaying) {
+          this.streamInterruptions += 1;
+          this.captureStatus = 'stalled';
+          this.evaluateStreamLock();
+        }
+      };
+      el.onplaying = () => {
+        if (this.inputMode === 'direct') {
+          this.captureStatus = this.mediaIsLive ? 'live-stream' : 'direct-stream';
+          this.evaluateStreamLock();
         }
       };
       this.mediaEl = el;
@@ -1347,6 +1733,9 @@ export class SonoraDSPEngine {
 
     this.mediaIsLive = isLive;
     this.inputMode = 'direct';
+    this.captureTrackSampleRate = null;
+    this.captureStatus = isLive ? 'live-stream' : 'direct-stream';
+    this.captureLabel = url;
     this.mediaEl.loop = !isLive && this.isLooping;
     this.mediaEl.playbackRate = isLive ? 1 : this.params.tempoRate;
 
@@ -1360,6 +1749,7 @@ export class SonoraDSPEngine {
     await this.mediaEl.play();
     this.isPlaying = true;
     this.updateDegradationNodes();
+    this.evaluateStreamLock(true);
   }
 
   public async resumeMediaElement(): Promise<void> {
@@ -1371,6 +1761,8 @@ export class SonoraDSPEngine {
     this.mediaEl.playbackRate = this.mediaIsLive ? 1 : this.params.tempoRate;
     await this.mediaEl.play();
     this.isPlaying = true;
+    this.captureStatus = this.mediaIsLive ? 'live-stream' : 'direct-stream';
+    this.evaluateStreamLock();
   }
 
   public pauseMediaElement(): void {
@@ -1457,7 +1849,9 @@ export class SonoraDSPEngine {
           echoCancellation: false,
           noiseSuppression: false,
           autoGainControl: false,
-          suppressLocalAudioPlayback: false,
+          // CRITICAL: Mute the captured source tab locally so raw tab audio does NOT duplicate
+          // and comb-filter over SONORA's processed master output!
+          suppressLocalAudioPlayback: true,
         } as MediaTrackConstraints,
         systemAudio: 'include',
         selfBrowserSurface: 'exclude',
@@ -1531,10 +1925,38 @@ export class SonoraDSPEngine {
     const audioOnlyStream = new MediaStream(audioTracks);
     const primaryTrack = audioTracks[0];
     primaryTrack.enabled = true;
+    const trackSettings =
+      typeof primaryTrack.getSettings === 'function' ? primaryTrack.getSettings() : {};
+    this.captureTrackSampleRate =
+      typeof trackSettings.sampleRate === 'number' && Number.isFinite(trackSettings.sampleRate)
+        ? trackSettings.sampleRate
+        : null;
+    const label = primaryTrack.label || videoLabel || 'Captured Tab / System Audio';
+    this.captureLabel = label;
+    this.captureStatus = primaryTrack.muted ? 'muted-by-browser' : 'active';
+
+    primaryTrack.onmute = () => {
+      if (this.inputMode === 'stream') {
+        this.streamInterruptions += 1;
+        this.captureStatus = 'muted-by-browser';
+        this.evaluateStreamLock();
+      }
+    };
+    primaryTrack.onunmute = () => {
+      if (this.inputMode === 'stream') {
+        this.captureStatus = 'active';
+        if (this.ctx?.state === 'suspended') {
+          void this.ctx.resume().catch(() => {});
+        }
+        this.evaluateStreamLock();
+      }
+    };
     primaryTrack.onended = () => {
+      this.streamInterruptions += 1;
       this.stopStreamInternal();
       if (this.inputMode === 'stream') {
         this.isPlaying = false;
+        this.captureStatus = 'ended';
         this.onStreamEndedCb?.();
       }
     };
@@ -1546,14 +1968,15 @@ export class SonoraDSPEngine {
     this.inputMode = 'stream';
     this.isPlaying = true;
     this.updateDegradationNodes();
+    this.evaluateStreamLock(true);
 
-    const label = primaryTrack.label || videoLabel || 'Captured Tab / System Audio';
     return { label };
   }
 
   public stopStreamCapture(): void {
     this.stopStreamInternal();
     this.isPlaying = false;
+    this.captureStatus = 'idle';
   }
 
   private stopStreamInternal(): void {
@@ -1568,6 +1991,8 @@ export class SonoraDSPEngine {
     if (this.displayStream) {
       this.displayStream.getTracks().forEach((t) => {
         t.onended = null;
+        t.onmute = null;
+        t.onunmute = null;
         try {
           t.stop();
         } catch {
@@ -1586,6 +2011,11 @@ export class SonoraDSPEngine {
         }
       });
       this.displayVideoTracks = [];
+    }
+    this.captureTrackSampleRate = null;
+    if (this.inputMode === 'stream') {
+      this.captureStatus = 'idle';
+      this.captureLabel = '';
     }
   }
 
@@ -1645,19 +2075,191 @@ export class SonoraDSPEngine {
         this.ctx.currentTime,
         false,
         next.spatialEnabled && next.orbit8DEnabled,
-        this.getTrackReplayGainDb()
+        this.getTrackReplayGainDb(),
+        this.sareState.enabled,
+        this.sareState.allowCreativeEcho,
+        this.lowOverheadMode
       );
       this.syncOrbitLoop();
     }
   }
 
+  private connectWetPath(): void {
+    if (this.wetConnected || !this.chain || !this.chainInputGate || !this.wetLoudnessMatchGain) return;
+    try {
+      this.chainInputGate.connect(this.chain.input);
+      this.chain.output.connect(this.wetLoudnessMatchGain);
+      this.wetConnected = true;
+      this.dspSuspended = false;
+    } catch {
+      // ignore if already connected
+    }
+  }
+
+  private disconnectWetPathForCpuSave(): void {
+    if (!this.wetConnected || !this.chain || !this.chainInputGate || !this.wetLoudnessMatchGain) return;
+    try {
+      this.chainInputGate.disconnect(this.chain.input);
+    } catch {
+      // ignore
+    }
+    try {
+      this.chain.output.disconnect(this.wetLoudnessMatchGain);
+    } catch {
+      // ignore
+    }
+    this.wetConnected = false;
+    this.dspSuspended = true;
+  }
+
+  private syncActiveGates(immediate = false): void {
+    if (!this.ctx || !this.dryGain || !this.wetGain) return;
+    if (this.suspendWetTimer !== null) {
+      window.clearTimeout(this.suspendWetTimer);
+      this.suspendWetTimer = null;
+    }
+    const now = this.ctx.currentTime;
+    const crossfadeSec = 0.028; // 28 ms click-free complementary linear crossfade to exact 0.0
+    const useWet = this.enginePowered && !this.isBypassed;
+
+    // Ensure wet DSP nodes are connected immediately before ramping ON
+    if (useWet) {
+      this.connectWetPath();
+      this.sare?.setActive(this.sareState.enabled, immediate);
+    }
+
+    this.dryGain.gain.cancelScheduledValues(now);
+    this.wetGain.gain.cancelScheduledValues(now);
+    this.chainInputGate?.gain.cancelScheduledValues(now);
+
+    if (immediate) {
+      this.dryGain.gain.setValueAtTime(useWet ? 0 : 1, now);
+      this.wetGain.gain.setValueAtTime(useWet ? 1 : 0, now);
+      this.chainInputGate?.gain.setValueAtTime(useWet ? 1 : 0, now);
+      if (!useWet) {
+        this.sare?.setActive(false, true);
+        this.disconnectWetPathForCpuSave();
+      }
+    } else {
+      const curDry = this.dryGain.gain.value;
+      const curWet = this.wetGain.gain.value;
+      const curGate = this.chainInputGate?.gain.value ?? (useWet ? 1 : 0);
+      this.dryGain.gain.setValueAtTime(curDry, now);
+      this.wetGain.gain.setValueAtTime(curWet, now);
+      this.chainInputGate?.gain.setValueAtTime(curGate, now);
+
+      this.dryGain.gain.linearRampToValueAtTime(useWet ? 0 : 1, now + crossfadeSec);
+      this.wetGain.gain.linearRampToValueAtTime(useWet ? 1 : 0, now + crossfadeSec);
+      this.chainInputGate?.gain.linearRampToValueAtTime(useWet ? 1 : 0, now + (useWet ? 0.008 : crossfadeSec));
+
+      if (!useWet) {
+        // After crossfade reaches exact 0.0, suspend/disconnect DSP chain to save CPU
+        this.suspendWetTimer = window.setTimeout(() => {
+          this.suspendWetTimer = null;
+          if (!this.enginePowered || this.isBypassed) {
+            this.sare?.setActive(false, true);
+            this.disconnectWetPathForCpuSave();
+          }
+        }, 75);
+      }
+    }
+    this.syncOrbitLoop();
+  }
+
   public setBypass(bypassed: boolean): void {
     this.isBypassed = bypassed;
-    if (this.ctx && this.dryGain && this.wetGain) {
-      const now = this.ctx.currentTime;
-      this.dryGain.gain.setTargetAtTime(bypassed ? 1 : 0, now, 0.015);
-      this.wetGain.gain.setTargetAtTime(bypassed ? 0 : 1, now, 0.015);
+    this.syncActiveGates(false);
+  }
+
+  public setEnginePowered(powered: boolean): void {
+    this.enginePowered = powered;
+    if (powered) {
+      this.isBypassed = false;
     }
+    this.syncActiveGates(false);
+  }
+
+  public isEnginePowered(): boolean {
+    return this.enginePowered;
+  }
+
+  public setABCompareMode(mode: ABCompareMode): void {
+    this.abCompareMode = mode;
+    if (this.ctx && this.wetLoudnessMatchGain) {
+      const now = this.ctx.currentTime;
+      if (mode === 'actual-output') {
+        this.loudnessMatchTrimDb = 0;
+        this.wetLoudnessMatchGain.gain.setTargetAtTime(1, now, 0.025);
+      } else {
+        this.wetLoudnessMatchGain.gain.setTargetAtTime(dbToGain(this.loudnessMatchTrimDb), now, 0.04);
+      }
+    }
+  }
+
+  public getABCompareMode(): ABCompareMode {
+    return this.abCompareMode;
+  }
+
+  public setMonoCheck(enabled: boolean): void {
+    this.monoCheckEnabled = enabled;
+    if (this.ctx && this.monoDirectGain && this.monoWetGain) {
+      const now = this.ctx.currentTime;
+      this.monoDirectGain.gain.setTargetAtTime(enabled ? 0 : 1, now, 0.015);
+      this.monoWetGain.gain.setTargetAtTime(enabled ? 1 : 0, now, 0.015);
+    }
+  }
+
+  public isMonoCheckEnabled(): boolean {
+    return this.monoCheckEnabled;
+  }
+
+  public getTrueABStatus(): {
+    enginePowered: boolean;
+    isBypassed: boolean;
+    isWetActive: boolean;
+    mode: ABCompareMode;
+    loudnessMatchTrimDb: number;
+    dryLatencyMs: number;
+    dspSuspended: boolean;
+    monoCheckEnabled: boolean;
+  } {
+    return {
+      enginePowered: this.enginePowered,
+      isBypassed: this.isBypassed,
+      isWetActive: this.enginePowered && !this.isBypassed,
+      mode: this.abCompareMode,
+      loudnessMatchTrimDb: Number(this.loudnessMatchTrimDb.toFixed(2)),
+      dryLatencyMs: Number((this.dryLatencySec * 1000).toFixed(2)),
+      dspSuspended: this.dspSuspended,
+      monoCheckEnabled: this.monoCheckEnabled,
+    };
+  }
+
+  public getLimiterStats(): {
+    reductionDb: number;
+    clippedSamples: number;
+    isLookaheadWorklet: boolean;
+  } {
+    return {
+      reductionDb: this.lastLimiterReductionDb,
+      clippedSamples: this.totalClippedSamples,
+      isLookaheadWorklet: Boolean(this.chain?.isLookaheadLimiter),
+    };
+  }
+
+  public async loadCustomBrirFile(file: File | null): Promise<string | null> {
+    if (!file) {
+      this.customBrirBuffer = null;
+      this.sare?.setCustomBrirBuffer(null);
+      return null;
+    }
+    await this.ensureInitialized();
+    if (!this.ctx) return null;
+    const ab = await file.arrayBuffer();
+    const decoded = await this.ctx.decodeAudioData(ab.slice(0));
+    this.customBrirBuffer = decoded;
+    this.sare?.setCustomBrirBuffer(decoded);
+    return file.name;
   }
 
   public setMonitorMuted(muted: boolean): void {
@@ -1805,6 +2407,47 @@ export class SonoraDSPEngine {
     return this.rawFreqBuf;
   }
 
+  public readEnhancedFrequencyData(): Float32Array | null {
+    if (!this.enhancedAnalyser || this.dspSuspended) return null;
+    this.enhancedAnalyser.getFloatFrequencyData(this.enhFreqBuf);
+    return this.enhFreqBuf;
+  }
+
+  public getHardwarePerfTelemetry(): {
+    baseLatencyMs: number | null;
+    outputLatencyMs: number | null;
+    sampleRate: number;
+    workletActive: boolean;
+    sareChannelFxCount: number;
+    jsHeapUsedMb: number | null;
+  } {
+    const c = this.ctx as (AudioContext & { outputLatency?: number }) | null;
+    const baseMs =
+      c && typeof c.baseLatency === 'number' && Number.isFinite(c.baseLatency)
+        ? Number((c.baseLatency * 1000).toFixed(1))
+        : null;
+    const outMs =
+      c && typeof c.outputLatency === 'number' && Number.isFinite(c.outputLatency) && c.outputLatency > 0
+        ? Number((c.outputLatency * 1000).toFixed(1))
+        : null;
+    const perfMem = (
+      performance as unknown as { memory?: { usedJSHeapSize?: number } }
+    )?.memory;
+    const heapMb =
+      perfMem && typeof perfMem.usedJSHeapSize === 'number'
+        ? Number((perfMem.usedJSHeapSize / (1024 * 1024)).toFixed(1))
+        : null;
+    const sareSnap = this.sare?.getDiagnosticsSnapshot();
+    return {
+      baseLatencyMs: baseMs,
+      outputLatencyMs: outMs,
+      sampleRate: this.ctx?.sampleRate ?? 0,
+      workletActive: Boolean(this.chain?.isLookaheadLimiter),
+      sareChannelFxCount: sareSnap?.activeChannelFxCount ?? 0,
+      jsHeapUsedMb: heapMb,
+    };
+  }
+
   public readMeters(): LiveMeters {
     if (
       !this.ctx ||
@@ -1873,12 +2516,51 @@ export class SonoraDSPEngine {
     const corrDen = Math.sqrt(corrDenL * corrDenR);
     const correlation = corrDen > 1e-6 ? Math.max(-1, Math.min(1, corrNum / corrDen)) : 1;
 
+    // Fair loudness-matching estimator (only updates while wet chain is live & signal > -46 dBFS)
+    if (
+      this.wetConnected &&
+      this.wetPreMatchAnalyser &&
+      this.wetLoudnessMatchGain &&
+      this.enginePowered &&
+      !this.isBypassed
+    ) {
+      this.wetPreMatchAnalyser.getFloatTimeDomainData(this.timeBufWetPre);
+      let wpSum = 0;
+      for (let i = 0; i < this.timeBufWetPre.length; i++) {
+        wpSum += this.timeBufWetPre[i] * this.timeBufWetPre[i];
+      }
+      const wetPreRms = Math.sqrt(wpSum / this.timeBufWetPre.length);
+      if (inRms > 0.005 && wetPreRms > 0.005) {
+        const alpha = 0.08;
+        this.dryRmsSmoothLin =
+          this.dryRmsSmoothLin <= 1e-5 ? inRms : this.dryRmsSmoothLin * (1 - alpha) + inRms * alpha;
+        this.wetPreRmsSmoothLin =
+          this.wetPreRmsSmoothLin <= 1e-5 ? wetPreRms : this.wetPreRmsSmoothLin * (1 - alpha) + wetPreRms * alpha;
+        const targetDb = computeLoudnessMatchGainDb(
+          gainToDb(this.dryRmsSmoothLin),
+          gainToDb(this.wetPreRmsSmoothLin)
+        );
+        this.loudnessMatchTrimDb = this.loudnessMatchTrimDb * 0.85 + targetDb * 0.15;
+        if (this.abCompareMode === 'loudness-matched') {
+          this.wetLoudnessMatchGain.gain.setTargetAtTime(
+            dbToGain(this.loudnessMatchTrimDb),
+            this.ctx.currentTime,
+            0.09
+          );
+        }
+      }
+    }
+
     this.rawAnalyser.getFloatFrequencyData(this.rawFreqBuf);
-    this.enhancedAnalyser.getFloatFrequencyData(this.enhFreqBuf);
+    if (!this.dspSuspended) {
+      this.enhancedAnalyser.getFloatFrequencyData(this.enhFreqBuf);
+    }
 
     const nyquist = this.ctx.sampleRate / 2;
     const rawBandwidthHz = this.estimateBandwidth(this.rawFreqBuf, nyquist);
-    const enhancedBandwidthHz = this.estimateBandwidth(this.enhFreqBuf, nyquist);
+    const enhancedBandwidthHz = this.dspSuspended
+      ? rawBandwidthHz
+      : this.estimateBandwidth(this.enhFreqBuf, nyquist);
 
     const outPeakDb = Math.max(-80, gainToDb(outPeakMax));
     const outRmsDb = Math.max(-80, gainToDb(outRms));
@@ -1992,8 +2674,14 @@ export class SonoraDSPEngine {
 
     const rate = applyEnhancement ? this.params.tempoRate : 1;
     const baseDuration = srcBuffer.duration / rate;
-    const tailPad =
-      applyEnhancement && (this.params.reverbEnv !== 'dry' || this.params.echoEnabled) ? 1.5 : 0;
+    const useSareOffline = applyEnhancement && this.enginePowered && this.sareState.enabled;
+    const tailPad = applyEnhancement && this.enginePowered
+      ? useSareOffline
+        ? Math.min(3.5, Math.max(0.4, this.sareState.hall.reverbMix > 0.01 ? this.sareState.hall.reverbTimeSec * 0.85 : 0.35))
+        : this.params.reverbEnv !== 'dry' || this.params.echoEnabled
+          ? 1.5
+          : 0
+      : 0;
     const totalDuration = baseDuration + tailPad;
 
     let offlineCtx: OfflineAudioContext;
@@ -2066,11 +2754,34 @@ export class SonoraDSPEngine {
       src.connect(inTrim);
     }
 
-    if (applyEnhancement) {
+    if (applyEnhancement && this.enginePowered) {
       const offlineIrCache = new Map<Exclude<ReverbEnvironment, 'dry'>, AudioBuffer>();
       const chain = buildDSPChain(offlineCtx, workletOk, offlineIrCache);
-      applyParamsToChain(offlineCtx, chain, this.params, offlineIrCache, 0, true);
+      applyParamsToChain(
+        offlineCtx,
+        chain,
+        this.params,
+        offlineIrCache,
+        0,
+        true,
+        false,
+        this.getTrackReplayGainDb(),
+        useSareOffline,
+        this.sareState.allowCreativeEcho
+      );
       inTrim.connect(chain.input);
+
+      if (useSareOffline) {
+        const offlineSare = new SAREAcousticEngine(offlineCtx, this.sareState, { offline: true });
+        if (this.customBrirBuffer && this.customBrirBuffer.sampleRate === actualRate) {
+          offlineSare.setCustomBrirBuffer(this.customBrirBuffer);
+        }
+        chain.preSpatialOut.connect(offlineSare.input);
+        offlineSare.output.connect(chain.masterIn);
+      } else {
+        chain.legacySpatialOut.connect(chain.masterIn);
+      }
+
       chain.output.connect(offlineCtx.destination);
     } else {
       inTrim.connect(offlineCtx.destination);
@@ -2087,12 +2798,32 @@ export class SonoraDSPEngine {
   }
 
   public setSAREState(next: SAREState, immediate = false): ComputedSpeakerAcoustics[] {
+    const modeChanged =
+      next.enabled !== this.sareState.enabled ||
+      next.allowCreativeEcho !== this.sareState.allowCreativeEcho;
     this.sareState = next;
     if (this.ctx && this.sareDryGain && this.sareWetGain) {
       const now = this.ctx.currentTime;
       const tc = immediate ? 0.001 : 0.03;
       this.sareDryGain.gain.setTargetAtTime(next.enabled ? 0 : 1, now, tc);
       this.sareWetGain.gain.setTargetAtTime(next.enabled ? 1 : 0, now, tc);
+      this.sare?.setActive(this.enginePowered && !this.isBypassed && next.enabled, immediate);
+    }
+    if (modeChanged && this.ctx && this.chain) {
+      applyParamsToChain(
+        this.ctx,
+        this.chain,
+        this.params,
+        this.irCache,
+        this.ctx.currentTime,
+        immediate,
+        this.params.spatialEnabled && this.params.orbit8DEnabled,
+        this.getTrackReplayGainDb(),
+        next.enabled,
+        next.allowCreativeEcho,
+        this.lowOverheadMode
+      );
+      this.syncOrbitLoop();
     }
     if (this.sare) {
       return this.sare.applyState(next, immediate);
@@ -2108,7 +2839,609 @@ export class SonoraDSPEngine {
     return this.sare ? this.sare.readSpeakerMeters() : [];
   }
 
+  // --- SONORA Acoustic Intelligence (SAI) Engine Hooks ---
+
+  public setSAISynthModules(modules: SynthModuleConfig[], immediate = false): void {
+    this.pendingSynthModules = modules;
+    if (this.saiSynth) {
+      this.saiSynth.applySynthModules(modules, immediate);
+    }
+  }
+
+  public setSAIRoutingMatrix(matrix: RoutingMatrixState, immediate = false): void {
+    this.pendingRoutingMatrix = matrix;
+    if (this.sare) {
+      this.sare.applyRoutingMatrix(matrix, immediate);
+    }
+  }
+
+  public async setSAIOscillator(config: OscillatorLabConfig): Promise<void> {
+    if (config.enabled && !this.ctx) {
+      await this.ensureInitialized();
+    }
+    if (this.ctx && this.ctx.state === 'suspended' && config.enabled) {
+      try {
+        await this.ctx.resume();
+      } catch {
+        // ignore autoplay lock until next gesture
+      }
+    }
+    if (this.sare) {
+      this.sare.setOscTargetSpeaker(config.targetSpeaker);
+      if (config.enabled && this.sareState.enabled) {
+        this.sare.setActive(this.enginePowered && !this.isBypassed, false);
+      }
+    }
+    if (this.musicOscDuckGain && this.ctx) {
+      const duckTarget = config.enabled && !config.mixWithMusic ? 0 : 1;
+      this.musicOscDuckGain.gain.setTargetAtTime(duckTarget, this.ctx.currentTime, 0.025);
+    }
+    if (this.saiSynth) {
+      this.saiSynth.applyOscillatorConfig(config);
+    }
+  }
+
+  public readSAISynthMeters(): Partial<Record<SynthModuleId, number>> {
+    return this.saiSynth ? this.saiSynth.readModuleMeters() : {};
+  }
+
+  public readSAISpeakerTelemetry(
+    analysisFreqHz = 1000,
+    referenceSpeakerId: SpeakerId = 'FC'
+  ): SpeakerDetailedTelemetry[] {
+    return this.sare
+      ? this.sare.readSpeakerDetailedTelemetry(analysisFreqHz, referenceSpeakerId)
+      : [];
+  }
+
+  public readSAIInputWaveform(): Float32Array | null {
+    return this.sare ? this.sare.readInputWaveform() : null;
+  }
+
+  public readSAILocalAdaptiveFeatures(
+    rmsDb: number,
+    peakDb: number,
+    correlation: number
+  ): LocalAdaptiveFeatures | null {
+    if (!this.enhancedAnalyser || !this.ctx) return null;
+    if (this.adaptiveByteBuf.length !== this.enhancedAnalyser.frequencyBinCount) {
+      this.adaptiveByteBuf = new Uint8Array(this.enhancedAnalyser.frequencyBinCount);
+    }
+    this.enhancedAnalyser.getByteFrequencyData(this.adaptiveByteBuf);
+    return extractLocalAdaptiveFeatures(
+      this.adaptiveByteBuf,
+      this.ctx.sampleRate,
+      this.enhancedAnalyser.fftSize,
+      rmsDb,
+      peakDb,
+      correlation,
+      this.adaptivePrevEnergy
+    );
+  }
+
+  /**
+   * Reads ACTUAL live Web Audio AudioParam values, gate states, input/output RMS & peak,
+   * active signal routing path, and error status directly from the audio engine
+   * (zero fabricated values, zero UI state spoofing).
+   */
+  public getLiveDiagnostics(): {
+    initialized: boolean;
+    contextState: string;
+    sampleRate: number;
+    enginePowered: boolean;
+    isBypassed: boolean;
+    abCompareMode: ABCompareMode;
+    loudnessMatchTrimDb: number;
+    dryLatencyMs: number;
+    dspSuspended: boolean;
+    workletLoaded: boolean;
+    isLookaheadLimiter: boolean;
+    activeRoutingPath: string;
+    inputMode: InputMode;
+    isPlaying: boolean;
+    inputRmsDb: number;
+    inputPeakDb: number;
+    outputRmsDb: number;
+    outputPeakDb: number;
+    limiterReductionDb: number;
+    clippedSamples: number;
+    gates: {
+      dryGainLin: number;
+      wetGainLin: number;
+      chainInputGateLin: number;
+      legacySpatialGateLin: number;
+      sareDryLin: number;
+      sareWetLin: number;
+      musicOscDuckLin: number;
+      monitorGainLin: number;
+    };
+    modules: Array<{
+      module: string;
+      requested: string;
+      actual: string;
+      status: 'active' | 'bypassed' | 'gated-off' | 'error';
+    }>;
+    sare: ReturnType<SAREAcousticEngine['getDiagnosticsSnapshot']> | null;
+    errors: string[];
+  } {
+    const errors: string[] = [];
+    const m = this.readMeters();
+    const inPeak = Math.max(m.inputPeakL, m.inputPeakR);
+    const outPeak = Math.max(m.outputPeakL, m.outputPeakR);
+
+    if (!this.ctx || !this.chain) {
+      return {
+        initialized: false,
+        contextState: 'uninitialized',
+        sampleRate: 0,
+        enginePowered: this.enginePowered,
+        isBypassed: this.isBypassed,
+        abCompareMode: this.abCompareMode,
+        loudnessMatchTrimDb: 0,
+        dryLatencyMs: 0,
+        dspSuspended: !this.enginePowered || this.isBypassed,
+        workletLoaded: false,
+        isLookaheadLimiter: false,
+        activeRoutingPath: 'AudioContext not initialized yet (press Play or start a source)',
+        inputMode: this.inputMode,
+        isPlaying: this.isPlaying,
+        inputRmsDb: -80,
+        inputPeakDb: -80,
+        outputRmsDb: -80,
+        outputPeakDb: -80,
+        limiterReductionDb: 0,
+        clippedSamples: 0,
+        gates: {
+          dryGainLin: 0,
+          wetGainLin: 0,
+          chainInputGateLin: 0,
+          legacySpatialGateLin: 0,
+          sareDryLin: 0,
+          sareWetLin: 0,
+          musicOscDuckLin: 0,
+          monitorGainLin: 0,
+        },
+        modules: [],
+        sare: null,
+        errors: ['AudioContext is not started yet — start playback or click Play to inspect live AudioParams.'],
+      };
+    }
+
+    if (this.ctx.state === 'suspended') {
+      errors.push('AudioContext is suspended (waiting for user gesture).');
+    }
+    if (!this.workletLoaded) {
+      errors.push('AudioWorklet did not load — using native DynamicsCompressor fallback limiter.');
+    }
+
+    const c = this.chain;
+    const p = this.params;
+    const sareDiag = this.sare ? this.sare.getDiagnosticsSnapshot() : null;
+    const useWet = this.enginePowered && !this.isBypassed;
+    const activeRoutingPath = !useWet
+      ? 'Source → InputGain → dryGain(1.0) → masterOut → monitorGain → destination [BYPASSED]'
+      : this.sareState.enabled
+        ? 'Source → InputGain → Cleanup/EQ32/Bass/Clarity → preSpatialOut → SARE 2.0 (16ch HRTF + Shared Room) → Unified Master (Cal/Tone/Trim/5ms Limiter) → destination'
+        : 'Source → InputGain → Cleanup/EQ32/Bass/Clarity → legacySpatialOut → Unified Master (Cal/Tone/Trim/5ms Limiter) → destination';
+
+    const eqActiveCount = c.eq32Nodes.filter((n) => Math.abs(n.gain.value) > 0.05).length;
+    const eq63Actual = c.eq32Nodes[5]?.gain.value ?? 0; // 63 Hz
+    const eq1kActual = c.eq32Nodes[17]?.gain.value ?? 0; // 1 kHz
+    const eq10kActual = c.eq32Nodes[27]?.gain.value ?? 0; // 10 kHz
+    const trimActualDb = 20 * Math.log10(Math.max(1e-5, c.outputTrim.gain.value));
+
+    let limiterActual = 'fallback';
+    if (c.isLookaheadLimiter && c.limiter instanceof AudioWorkletNode) {
+      const cp = c.limiter.parameters.get('ceilingDb');
+      limiterActual = `${(cp?.value ?? -1).toFixed(2)} dBFS (5ms look-ahead worklet)`;
+    } else if (c.limiter instanceof DynamicsCompressorNode) {
+      limiterActual = `${c.limiter.threshold.value.toFixed(2)} dBFS (compressor fallback)`;
+    }
+
+    const modules: Array<{
+      module: string;
+      requested: string;
+      actual: string;
+      status: 'active' | 'bypassed' | 'gated-off' | 'error';
+    }> = [
+      {
+        module: 'Master Wet / Dry Gate',
+        requested: useWet ? 'ENHANCED (wet=1, dry=0)' : 'BYPASS (wet=0, dry=1)',
+        actual: `wet=${(this.wetGain?.gain.value ?? 0).toFixed(3)}, dry=${(this.dryGain?.gain.value ?? 0).toFixed(3)}`,
+        status: useWet ? 'active' : 'bypassed',
+      },
+      {
+        module: 'High-Pass Rumble (LR4)',
+        requested: `${p.highPassHz} Hz`,
+        actual: `${c.hp1.frequency.value.toFixed(1)} Hz / ${c.hp2.frequency.value.toFixed(1)} Hz`,
+        status: useWet ? 'active' : 'gated-off',
+      },
+      {
+        module: '32-Band Graphic EQ',
+        requested: `63Hz:${(p.eq32[5] ?? 0).toFixed(1)} · 1k:${(p.eq32[17] ?? 0).toFixed(1)} · 10k:${(p.eq32[27] ?? 0).toFixed(1)} dB`,
+        actual: `${eqActiveCount}/32 active · 63Hz:${eq63Actual.toFixed(2)} · 1k:${eq1kActual.toFixed(2)} · 10k:${eq10kActual.toFixed(2)} dB`,
+        status: !useWet ? 'gated-off' : eqActiveCount > 0 ? 'active' : 'bypassed',
+      },
+      {
+        module: 'Pre-SARE Clarity & Air',
+        requested: `Clarity ${p.clarityAmount}% · Air +${p.airBoostDb.toFixed(1)} dB`,
+        actual: `3.2kHz: ${c.clarityPeak.gain.value.toFixed(2)} dB · 11.2kHz: ${c.airShelf.gain.value.toFixed(2)} dB`,
+        status: !useWet ? 'gated-off' : c.clarityPeak.gain.value > 0.05 || c.airShelf.gain.value > 0.05 ? 'active' : 'bypassed',
+      },
+      {
+        module: 'M/S Vocal & Width',
+        requested: `Vocal ${p.vocalEnhance}% · Width ${this.sareState.enabled ? '100% (SARE auth)' : `${p.stereoWidth}%`}`,
+        actual: `Mid=${c.msMidGain.gain.value.toFixed(2)} · Side=${c.msSideGain.gain.value.toFixed(2)} · 3.1k=${c.vocalMidHigh.gain.value.toFixed(2)} dB`,
+        status: useWet ? 'active' : 'gated-off',
+      },
+      {
+        module: 'Legacy Spatial Gate',
+        requested: this.sareState.enabled ? 'GATED OFF (0.0)' : 'ACTIVE (1.0)',
+        actual: `gate=${c.legacySpatialGate.gain.value.toFixed(3)} · revWet=${c.reverbWet.gain.value.toFixed(3)} · haas=${c.haasGain.gain.value.toFixed(3)}`,
+        status: this.sareState.enabled ? 'gated-off' : 'active',
+      },
+      {
+        module: 'SARE 2.0 3-Band Bass',
+        requested: `Sub ${this.sareState.bassSubGainDb} · Imp ${this.sareState.bassImpactGainDb} · Pun ${this.sareState.bassPunchGainDb} dB`,
+        actual: sareDiag
+          ? `Sub=${sareDiag.bassSubLin}x · Imp=${sareDiag.bassImpactLin}x · Front112Hz=${sareDiag.bassPunchFrontPeakDb} dB · XO=${sareDiag.lfeCrossoverHz}Hz`
+          : 'none',
+        status: useWet && this.sareState.enabled ? 'active' : 'gated-off',
+      },
+      {
+        module: 'SARE 2.0 Spatial Engine',
+        requested: `${this.sareState.enabled ? 'ON' : 'OFF'} · Seat ${this.sareState.selectedSeatId} · Rev ${Math.round(this.sareState.hall.reverbMix * 100)}%`,
+        actual: sareDiag
+          ? `${sareDiag.audibleSpeakers}/16 audible · inGate=${sareDiag.inputGateLin} · revWet=${sareDiag.reverbWetLin} · ER=${sareDiag.earlyRefMasterLin}`
+          : 'none',
+        status: useWet && this.sareState.enabled ? 'active' : 'gated-off',
+      },
+      {
+        module: 'Headphone Calibration',
+        requested: p.calibrationDevice,
+        actual: `Low ${c.calLow.gain.value.toFixed(1)} · Mid ${c.calMid.gain.value.toFixed(1)} · High ${c.calHigh.gain.value.toFixed(1)} dB`,
+        status: !useWet ? 'gated-off' : p.calibrationDevice !== 'none' ? 'active' : 'bypassed',
+      },
+      {
+        module: 'Master Trim & Limiter',
+        requested: `Trim ${p.outputGainDb.toFixed(1)} dB · Ceil ${p.limiterCeilingDb.toFixed(1)} dBFS`,
+        actual: `Trim ${trimActualDb.toFixed(2)} dB · ${limiterActual} · GR ${this.lastLimiterReductionDb.toFixed(2)} dB`,
+        status: useWet ? 'active' : 'gated-off',
+      },
+      {
+        module: 'Mono Compatibility Check',
+        requested: this.monoCheckEnabled ? 'SUM (L+R)/2' : 'STEREO',
+        actual: `direct=${(this.monoDirectGain?.gain.value ?? 1).toFixed(3)} · monoSum=${(this.monoWetGain?.gain.value ?? 0).toFixed(3)}`,
+        status: this.monoCheckEnabled ? 'active' : 'bypassed',
+      },
+    ];
+
+    if (useWet && this.sareState.enabled && (this.sareDryGain?.gain.value ?? 0) > 0.01) {
+      errors.push('WARNING: sareDryGain > 0 while SARE is enabled (unexpected parallel path).');
+    }
+    if (useWet && (this.dryGain?.gain.value ?? 0) > 0.01) {
+      errors.push('WARNING: dryGain > 0 while Enhanced mode is active (parallel dry leak).');
+    }
+
+    return {
+      initialized: true,
+      contextState: this.ctx.state,
+      sampleRate: this.ctx.sampleRate,
+      enginePowered: this.enginePowered,
+      isBypassed: this.isBypassed,
+      abCompareMode: this.abCompareMode,
+      loudnessMatchTrimDb: Number(this.loudnessMatchTrimDb.toFixed(2)),
+      dryLatencyMs: Number((this.dryLatencySec * 1000).toFixed(2)),
+      dspSuspended: this.dspSuspended,
+      workletLoaded: this.workletLoaded,
+      isLookaheadLimiter: c.isLookaheadLimiter,
+      activeRoutingPath,
+      inputMode: this.inputMode,
+      isPlaying: this.isPlaying,
+      inputRmsDb: Number(m.inputRmsDb.toFixed(1)),
+      inputPeakDb: Number(inPeak.toFixed(1)),
+      outputRmsDb: Number(m.outputRmsDb.toFixed(1)),
+      outputPeakDb: Number(outPeak.toFixed(1)),
+      limiterReductionDb: Number(this.lastLimiterReductionDb.toFixed(2)),
+      clippedSamples: this.totalClippedSamples,
+      gates: {
+        dryGainLin: Number((this.dryGain?.gain.value ?? 0).toFixed(4)),
+        wetGainLin: Number((this.wetGain?.gain.value ?? 0).toFixed(4)),
+        chainInputGateLin: Number((this.chainInputGate?.gain.value ?? 0).toFixed(4)),
+        legacySpatialGateLin: Number(c.legacySpatialGate.gain.value.toFixed(4)),
+        sareDryLin: Number((this.sareDryGain?.gain.value ?? 0).toFixed(4)),
+        sareWetLin: Number((this.sareWetGain?.gain.value ?? 0).toFixed(4)),
+        musicOscDuckLin: Number((this.musicOscDuckGain?.gain.value ?? 1).toFixed(4)),
+        monitorGainLin: Number((this.monitorGain?.gain.value ?? 0).toFixed(4)),
+      },
+      modules,
+      sare: sareDiag,
+      errors,
+    };
+  }
+
+  public setStreamLockProfile(profile: StreamLockProfile): void {
+    this.streamLockCtrl.setProfile(profile);
+    this.evaluateStreamLock(true);
+  }
+
+  public getStreamLockProfile(): StreamLockProfile {
+    return this.streamLockCtrl.getProfile();
+  }
+
+  public setAiUpdateStatus(status: string): void {
+    this.lastAiUpdateStatus = status;
+  }
+
+  public evaluateStreamLock(resetBufferOnModeChange = false): void {
+    const sr = this.ctx?.sampleRate ?? 48000;
+    const sourceKind =
+      !this.isPlaying
+        ? 'none'
+        : this.inputMode === 'stream'
+          ? 'capture'
+          : this.inputMode === 'direct'
+            ? 'stream'
+            : this.inputMode === 'file'
+              ? 'file'
+              : 'demo';
+
+    const mismatch =
+      this.captureTrackSampleRate !== null &&
+      Math.abs(this.captureTrackSampleRate - sr) > 100;
+
+    const budgetMs = (this.streamLockTelemetry.quantumSamples / sr) * 1000;
+    const loadRatio =
+      this.streamLockTelemetry.avgProcessMs >= 0 && budgetMs > 0
+        ? this.streamLockTelemetry.avgProcessMs / budgetMs
+        : 0;
+
+    const plan = this.streamLockCtrl.evaluate({
+      sampleRate: sr,
+      sourceKind,
+      sampleRateMismatch: mismatch,
+      recentUnderruns: this.streamLockTelemetry.underrunCount,
+      recentOverflows: this.streamLockTelemetry.overflowCount,
+      workletLoadRatio: loadRatio,
+      mainThreadJitterMs: this.mainThreadJitterMs,
+    });
+
+    const modeChanged = this.streamLockMode !== plan.activeMode;
+    this.streamLockMode = plan.activeMode;
+    this.streamLockTargetMs = plan.targetMs;
+
+    if (this.ctx && this.streamLockNode) {
+      const pTarget = this.streamLockNode.parameters.get('targetSamples');
+      const pBypass = this.streamLockNode.parameters.get('bypass');
+      const now = this.ctx.currentTime;
+      if (resetBufferOnModeChange && modeChanged) {
+        this.streamLockNode.port.postMessage({ type: 'reset', keepStats: true });
+      }
+      if (pTarget) pTarget.setValueAtTime(plan.targetSamples, now);
+      if (pBypass) pBypass.setValueAtTime(plan.bypassPassThrough ? 1 : 0, now);
+    }
+  }
+
+  public recordMainThreadFrameDelta(frameDeltaMs: number): PerformanceTierState {
+    if (frameDeltaMs > 0 && frameDeltaMs < 500) {
+      this.mainThreadJitterMs = this.mainThreadJitterMs * 0.85 + frameDeltaMs * 0.15;
+    }
+    const sr = this.ctx?.sampleRate ?? 48000;
+    const budgetMs = (this.streamLockTelemetry.quantumSamples / sr) * 1000;
+    const loadRatio =
+      this.streamLockTelemetry.avgProcessMs >= 0 && budgetMs > 0
+        ? this.streamLockTelemetry.avgProcessMs / budgetMs
+        : 0;
+
+    const state = this.perfCtrl.recordSample(frameDeltaMs, loadRatio, 0);
+    const shouldTrimDsp = state.trimHeavyDsp;
+    if (shouldTrimDsp !== this.lowOverheadMode) {
+      this.lowOverheadMode = shouldTrimDsp;
+      this.sare?.setLowOverheadMode(shouldTrimDsp);
+      this.saiSynth?.setLowOverheadMode(shouldTrimDsp);
+      if (this.ctx && this.chain) {
+        applyParamsToChain(
+          this.ctx,
+          this.chain,
+          this.params,
+          this.irCache,
+          this.ctx.currentTime,
+          false,
+          this.params.spatialEnabled && this.params.orbit8DEnabled,
+          this.getTrackReplayGainDb(),
+          this.sareState.enabled,
+          this.sareState.allowCreativeEcho,
+          this.lowOverheadMode
+        );
+      }
+    }
+
+    const nowMs = performance.now();
+    if (nowMs - this.lastPerfEvalMs > 500) {
+      this.lastPerfEvalMs = nowMs;
+      this.evaluateStreamLock(false);
+    }
+
+    return state;
+  }
+
+  public getPerformanceTierState(): PerformanceTierState {
+    return this.perfCtrl.getState();
+  }
+
+  public getStreamDiagnosticsSnapshot(): StreamDiagnosticsSnapshot {
+    const sr = this.ctx?.sampleRate ?? 0;
+    const hasCtx = Boolean(this.ctx);
+    const c = this.ctx as (AudioContext & { outputLatency?: number }) | null;
+    const tel = this.streamLockTelemetry;
+    const quantum = tel.quantumSamples || 128;
+    const budgetMs = sr > 0 ? (quantum / sr) * 1000 : 0;
+
+    const baseLatMs =
+      c && typeof c.baseLatency === 'number' && Number.isFinite(c.baseLatency)
+        ? c.baseLatency * 1000
+        : null;
+    const outLatMs =
+      c && typeof c.outputLatency === 'number' && Number.isFinite(c.outputLatency) && c.outputLatency > 0
+        ? c.outputLatency * 1000
+        : null;
+
+    const occMs =
+      sr > 0 ? (tel.occupancySamples / sr) * 1000 : 0;
+    const fillPct =
+      tel.capacitySamples > 0 ? (tel.occupancySamples / tel.capacitySamples) * 100 : 0;
+
+    const hasMeasuredProcess = tel.avgProcessMs >= 0 && this.workletLoaded;
+    const headroomPct =
+      hasMeasuredProcess && budgetMs > 0
+        ? Math.max(0, Math.min(100, (1 - tel.avgProcessMs / budgetMs) * 100))
+        : 0;
+
+    const limiterLatMs = this.chain?.isLookaheadLimiter && this.enginePowered && !this.isBypassed ? 5 : 0;
+    const totalEstLatMs =
+      (baseLatMs ?? 12) +
+      (outLatMs ?? 10) +
+      (this.streamLockMode === 'buffered' ? occMs : 0) +
+      limiterLatMs;
+
+    const activeModules: string[] = [];
+    if (!this.enginePowered || this.isBypassed) {
+      activeModules.push('True A/B Bypass (Dry Path)');
+    } else {
+      if (this.params.noiseReduction > 0 || this.params.hissSmooth > 0) activeModules.push('Denoiser');
+      if (this.params.eq32.some((v) => Math.abs(v) > 0.05)) activeModules.push('32-Band EQ');
+      if (this.params.exciterDrive > 0.5) activeModules.push('Harmonic Exciter');
+      if (this.params.subHarmonic > 0.5) activeModules.push('Sub-Harmonic');
+      if (this.sareState.enabled) {
+        activeModules.push('SARE 2.0 (16ch)');
+        if (this.sareState.hall.reverbMix > 0.005) activeModules.push('Cinema Reverb');
+      } else if (this.params.spatialEnabled) {
+        activeModules.push('Legacy Spatial');
+      }
+      if (this.chain?.isLookaheadLimiter) activeModules.push('5ms Look-Ahead Limiter');
+    }
+
+    const mismatch =
+      this.captureTrackSampleRate !== null && sr > 0
+        ? Math.abs(this.captureTrackSampleRate - sr) > 100
+        : false;
+
+    return {
+      timestamp: Date.now(),
+      audioContextState: {
+        value: this.ctx ? this.ctx.state : 'uninitialized',
+        confidence: hasCtx ? 'Measured' : 'Unavailable',
+      },
+      captureStatus: {
+        value:
+          this.inputMode === 'stream'
+            ? `${this.captureStatus}${this.captureLabel ? ` (${this.captureLabel})` : ''}`
+            : this.inputMode === 'direct'
+              ? `${this.captureStatus} (Direct Stream)`
+              : this.isPlaying
+                ? `playing (${this.inputMode})`
+                : 'idle',
+        confidence: 'Measured',
+      },
+      sourceType: {
+        value: this.inputMode,
+        confidence: 'Measured',
+      },
+      contextSampleRate: {
+        value: sr,
+        confidence: hasCtx ? 'Measured' : 'Unavailable',
+      },
+      captureTrackSampleRate: {
+        value: this.captureTrackSampleRate,
+        confidence: this.captureTrackSampleRate !== null ? 'Measured' : 'Unavailable',
+        detail:
+          this.captureTrackSampleRate === null
+            ? 'Only exposed on live tab/mic MediaStreamTracks when provided by Chromium.'
+            : undefined,
+      },
+      sampleRateMismatch: {
+        value: mismatch,
+        confidence:
+          this.inputMode === 'stream' && this.captureTrackSampleRate !== null
+            ? 'Measured'
+            : 'Unavailable',
+      },
+      streamLockProfile: this.streamLockCtrl.getProfile(),
+      streamLockMode: {
+        value: this.streamLockMode,
+        confidence: this.streamLockNode ? 'Measured' : 'Estimated',
+      },
+      ringBufferOccupancySamples: {
+        value: tel.occupancySamples,
+        confidence: this.streamLockNode ? 'Measured' : 'Unavailable',
+      },
+      ringBufferCapacitySamples: {
+        value: tel.capacitySamples,
+        confidence: this.streamLockNode ? 'Measured' : 'Unavailable',
+      },
+      ringBufferOccupancyMs: {
+        value: Number(occMs.toFixed(1)),
+        confidence: this.streamLockNode && sr > 0 ? 'Measured' : 'Unavailable',
+      },
+      ringBufferFillPct: {
+        value: Number(fillPct.toFixed(1)),
+        confidence: this.streamLockNode ? 'Measured' : 'Unavailable',
+      },
+      underrunCount: {
+        value: tel.underrunCount,
+        confidence: this.streamLockNode ? 'Measured' : 'Unavailable',
+      },
+      overflowCount: {
+        value: tel.overflowCount,
+        confidence: this.streamLockNode ? 'Measured' : 'Unavailable',
+      },
+      workletAvgProcessMs: {
+        value: hasMeasuredProcess ? Number(tel.avgProcessMs.toFixed(3)) : 0,
+        confidence: hasMeasuredProcess ? 'Measured' : 'Unavailable',
+        detail: hasMeasuredProcess ? undefined : 'performance.now() unavailable inside AudioWorkletGlobalScope',
+      },
+      workletMaxProcessMs: {
+        value: hasMeasuredProcess ? Number(tel.maxProcessMs.toFixed(3)) : 0,
+        confidence: hasMeasuredProcess ? 'Measured' : 'Unavailable',
+      },
+      workletBudgetMs: {
+        value: Number(budgetMs.toFixed(2)),
+        confidence: sr > 0 ? 'Measured' : 'Unavailable',
+      },
+      workletHeadroomPct: {
+        value: Number(headroomPct.toFixed(1)),
+        confidence: hasMeasuredProcess ? 'Measured' : 'Unavailable',
+      },
+      quantumSizeSamples: {
+        value: quantum,
+        confidence: this.streamLockNode ? 'Measured' : 'Estimated',
+      },
+      estimatedLatencyMs: {
+        value: Number(totalEstLatMs.toFixed(1)),
+        confidence: baseLatMs !== null && outLatMs !== null && this.streamLockNode ? 'Estimated' : 'Estimated',
+        detail: `Target cushion ${this.streamLockTargetMs} ms`,
+      },
+      activeDspModules: {
+        value: activeModules,
+        confidence: hasCtx ? 'Measured' : 'Estimated',
+      },
+      streamInterruptions: {
+        value: this.streamInterruptions,
+        confidence: 'Measured',
+      },
+      aiLastUpdateStatus: {
+        value: this.lastAiUpdateStatus,
+        confidence: 'Measured',
+      },
+      performanceTier: this.perfCtrl.getState(),
+    };
+  }
+
   public dispose(): void {
+    if (this.suspendWetTimer !== null) {
+      window.clearTimeout(this.suspendWetTimer);
+      this.suspendWetTimer = null;
+    }
     if (this.orbitRafId !== null) {
       cancelAnimationFrame(this.orbitRafId);
       this.orbitRafId = null;
@@ -2140,6 +3473,18 @@ export class SonoraDSPEngine {
       this.humOsc2?.stop();
     } catch {
       // ignore
+    }
+    if (this.saiSynth) {
+      this.saiSynth.dispose();
+      this.saiSynth = null;
+    }
+    if (this.musicOscDuckGain) {
+      try {
+        this.musicOscDuckGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.musicOscDuckGain = null;
     }
     if (this.sare) {
       this.sare.dispose();

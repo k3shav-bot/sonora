@@ -45,16 +45,20 @@ import {
   WALL_MATERIALS,
 } from '../data/sarePresets';
 import { SpeakerLiveMeter } from '../audio/sareEngine';
+import { PersonalCalibrationWizard } from './PersonalCalibrationWizard';
 
 interface SAREControlSuiteProps {
   state: SAREState;
   acoustics: ComputedSpeakerAcoustics[];
   speakerMeters: SpeakerLiveMeter[];
+  isPlaying?: boolean;
+  limiterStats?: { reductionDb: number; clippedSamples: number; isLookaheadWorklet: boolean };
+  onLoadCustomBrir?: (file: File | null) => Promise<void>;
   onChangeState: (updater: (prev: SAREState) => SAREState) => void;
   onApplyListeningMode: (modeId: ListeningModeId) => void;
 }
 
-type SuiteTab = 'modes' | 'speakers' | 'architect' | 'calibration' | 'extension';
+type SuiteTab = 'modes' | 'tuning' | 'speakers' | 'architect' | 'calibration' | 'extension';
 
 const GROUP_LABELS: Record<SpeakerGroup, { label: string; count: number }> = {
   front: { label: 'Front Screen Array', count: 3 },
@@ -87,6 +91,9 @@ export const SAREControlSuite: React.FC<SAREControlSuiteProps> = ({
   state,
   acoustics,
   speakerMeters,
+  isPlaying = false,
+  limiterStats,
+  onLoadCustomBrir,
   onChangeState,
   onApplyListeningMode,
 }) => {
@@ -302,14 +309,23 @@ export const SAREControlSuite: React.FC<SAREControlSuiteProps> = ({
         <div>
           <div className="flex items-center gap-2">
             <h3 className="font-serif text-lg tracking-wide text-[#f6e6c3] sm:text-xl">
-              SONORA Acoustic Reality Engine
+              SONORA HyperAcoustic 2.0
             </h3>
             <span className="rounded-md border border-[#e6c88a]/35 bg-[#e6c88a]/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#eed091]">
-              SARE 1.0
+              SARE 2.0
             </span>
+            {limiterStats && (
+              <span className="hidden rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 font-mono text-[10px] text-[#b8ac96] sm:inline">
+                {limiterStats.isLookaheadWorklet ? '5ms Look-Ahead' : 'Safety'} Limiter ·{' '}
+                {limiterStats.reductionDb < -0.1
+                  ? `${limiterStats.reductionDb.toFixed(1)} dB GR`
+                  : '0.0 dB GR'}{' '}
+                · {limiterStats.clippedSamples} clips
+              </span>
+            )}
           </div>
           <p className="mt-0.5 text-xs text-[#a99d86]">
-            Physically inspired 16-speaker virtual auditorium · 343 m/s acoustic propagation · No third-party certification claimed.
+            Authoritative 16-speaker stereo-upmix engine (not native multichannel) · 24 dB/oct LR4 crossover · 343 m/s · Single unified master stage.
           </p>
         </div>
 
@@ -345,9 +361,10 @@ export const SAREControlSuite: React.FC<SAREControlSuiteProps> = ({
         {(
           [
             { id: 'modes', label: 'Modes & 63 Seats', icon: Armchair },
+            { id: 'tuning', label: 'Bass & Binaural', icon: Sliders },
             { id: 'speakers', label: `16 Speakers (${activeCount})`, icon: Volume2 },
             { id: 'architect', label: 'Cinema Architect', icon: Building2 },
-            { id: 'calibration', label: 'Calibration & Tests', icon: Wand2 },
+            { id: 'calibration', label: 'Calibration & A/B', icon: Wand2 },
             { id: 'extension', label: 'YT Music Extension', icon: Chrome },
           ] as const
         ).map(({ id, label, icon: Icon }) => {
@@ -604,6 +621,251 @@ export const SAREControlSuite: React.FC<SAREControlSuiteProps> = ({
                   />
                 </label>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 1B: HYPERACOUSTIC 2.0 BASS & BINAURAL REALISM */}
+      {tab === 'tuning' && (
+        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-12">
+          {/* 3-Band Adaptive Cinema Bass Processor */}
+          <div className="glass-well space-y-3 rounded-xl p-4 lg:col-span-6">
+            <div>
+              <span className="font-mono text-[11px] tracking-wider text-[#d9c7a4] uppercase">
+                3-Band Adaptive Cinema Bass Processor
+              </span>
+              <p className="mt-0.5 text-[11px] text-[#9b8f7a]">
+                Complementary 24 dB/oct Linkwitz-Riley crossover prevents LFE/main bass doubling. Harmonic warmth is band-limited below 165 Hz to keep vocals pristine.
+              </p>
+            </div>
+
+            <div className="space-y-2.5 text-[11px] text-[#d5c8b0]">
+              <label className="block">
+                <div className="mb-0.5 flex justify-between font-mono">
+                  <span>Deep Sub-Bass (20–45 Hz)</span>
+                  <span className="text-[#e87a48]">
+                    {state.bassSubGainDb > 0 ? `+${state.bassSubGainDb}` : state.bassSubGainDb} dB
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-6}
+                  max={9}
+                  step={0.5}
+                  value={state.bassSubGainDb}
+                  onChange={(e) =>
+                    onChangeState((p) => ({ ...p, bassSubGainDb: Number(e.target.value) }))
+                  }
+                  className="w-full accent-[#e87a48]"
+                />
+              </label>
+
+              <label className="block">
+                <div className="mb-0.5 flex justify-between font-mono">
+                  <span>Cinema Impact (45–80 Hz)</span>
+                  <span className="text-[#eed091]">
+                    {state.bassImpactGainDb > 0 ? `+${state.bassImpactGainDb}` : state.bassImpactGainDb} dB
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-6}
+                  max={9}
+                  step={0.5}
+                  value={state.bassImpactGainDb}
+                  onChange={(e) =>
+                    onChangeState((p) => ({ ...p, bassImpactGainDb: Number(e.target.value) }))
+                  }
+                  className="w-full accent-[#d4af65]"
+                />
+              </label>
+
+              <label className="block">
+                <div className="mb-0.5 flex justify-between font-mono">
+                  <span>Musical Punch (80–150 Hz)</span>
+                  <span className="text-[#eed091]">
+                    {state.bassPunchGainDb > 0 ? `+${state.bassPunchGainDb}` : state.bassPunchGainDb} dB
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-6}
+                  max={9}
+                  step={0.5}
+                  value={state.bassPunchGainDb}
+                  onChange={(e) =>
+                    onChangeState((p) => ({ ...p, bassPunchGainDb: Number(e.target.value) }))
+                  }
+                  className="w-full accent-[#d4af65]"
+                />
+              </label>
+
+              <label className="block">
+                <div className="mb-0.5 flex justify-between font-mono">
+                  <span>Warm Harmonic Drive (35–165 Hz)</span>
+                  <span className="text-[#eed091]">{state.bassHarmonicDrive}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={2}
+                  value={state.bassHarmonicDrive}
+                  onChange={(e) =>
+                    onChangeState((p) => ({ ...p, bassHarmonicDrive: Number(e.target.value) }))
+                  }
+                  className="w-full accent-[#d4af65]"
+                />
+              </label>
+
+              <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/10 bg-white/[0.02] px-3 py-2 text-[11px] text-[#d5c8b0]">
+                <span>Allow Optional Creative DJ Echo with SARE 2.0</span>
+                <input
+                  type="checkbox"
+                  checked={state.allowCreativeEcho}
+                  onChange={(e) =>
+                    onChangeState((p) => ({ ...p, allowCreativeEcho: e.target.checked }))
+                  }
+                  className="h-3.5 w-3.5 accent-[#d4af65]"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* Binaural Realism, Manual Head Orientation & Optional Measured BRIR */}
+          <div className="glass-well space-y-3 rounded-xl p-4 lg:col-span-6">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[11px] tracking-wider text-[#d9c7a4] uppercase">
+                Binaural Head Orientation &amp; Externalization
+              </span>
+              <button
+                type="button"
+                onClick={() => onChangeState((p) => ({ ...p, headYawDeg: 0, headPitchDeg: 0 }))}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-[#cfc3ad] hover:text-[#fae7b5]"
+              >
+                <RotateCcw className="h-2.5 w-2.5" /> Center Head
+              </button>
+            </div>
+
+            <div className="space-y-2.5 text-[11px] text-[#d5c8b0]">
+              <label className="block">
+                <div className="mb-0.5 flex justify-between font-mono">
+                  <span>Head Yaw (Left ↔ Right)</span>
+                  <span className="text-[#eed091]">
+                    {state.headYawDeg > 0 ? `+${state.headYawDeg}° R` : state.headYawDeg < 0 ? `${state.headYawDeg}° L` : '0° Screen'}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-90}
+                  max={90}
+                  step={1}
+                  value={state.headYawDeg}
+                  onChange={(e) =>
+                    onChangeState((p) => ({ ...p, headYawDeg: Number(e.target.value) }))
+                  }
+                  className="w-full accent-[#d4af65]"
+                />
+              </label>
+
+              <label className="block">
+                <div className="mb-0.5 flex justify-between font-mono">
+                  <span>Head Pitch (Down ↕ Up)</span>
+                  <span className="text-[#eed091]">
+                    {state.headPitchDeg > 0 ? `+${state.headPitchDeg}°` : `${state.headPitchDeg}°`}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-45}
+                  max={45}
+                  step={1}
+                  value={state.headPitchDeg}
+                  onChange={(e) =>
+                    onChangeState((p) => ({ ...p, headPitchDeg: Number(e.target.value) }))
+                  }
+                  className="w-full accent-[#d4af65]"
+                />
+              </label>
+
+              <label className="block">
+                <div className="mb-0.5 flex justify-between font-mono">
+                  <span>Externalization Strength</span>
+                  <span className="text-[#eed091]">{state.externalization}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={state.externalization}
+                  onChange={(e) =>
+                    onChangeState((p) => ({ ...p, externalization: Number(e.target.value) }))
+                  }
+                  className="w-full accent-[#d4af65]"
+                />
+              </label>
+
+              <label className="block">
+                <div className="mb-0.5 flex justify-between font-mono">
+                  <span>Front Vocal Anchor Stability</span>
+                  <span className="text-[#eed091]">{state.vocalStability}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={state.vocalStability}
+                  onChange={(e) =>
+                    onChangeState((p) => ({ ...p, vocalStability: Number(e.target.value) }))
+                  }
+                  className="w-full accent-[#d4af65]"
+                />
+              </label>
+
+              {/* Optional User-Supplied Measured HRTF / BRIR WAV Loader */}
+              {onLoadCustomBrir && (
+                <div className="rounded-lg border border-white/10 bg-black/25 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-mono text-[10px] font-semibold text-[#e6d2a5]">
+                        Optional Measured HRTF / BRIR WAV
+                      </div>
+                      <div className="text-[10px] text-[#928671]">
+                        {state.customBrirName
+                          ? `Loaded: ${state.customBrirName}`
+                          : 'Using built-in Web Audio HRTF (load your own licensed WAV IR).'}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <label className="cursor-pointer rounded-md border border-[#e6c88a]/40 bg-[#e6c88a]/12 px-2 py-1 text-[10px] font-medium text-[#fae7b5] hover:bg-[#e6c88a]/22">
+                        Load WAV
+                        <input
+                          type="file"
+                          accept=".wav,audio/wav"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] || null;
+                            if (f) void onLoadCustomBrir(f);
+                            e.currentTarget.value = '';
+                          }}
+                        />
+                      </label>
+                      {state.customBrirName && (
+                        <button
+                          type="button"
+                          onClick={() => void onLoadCustomBrir(null)}
+                          className="rounded-md border border-white/15 px-2 py-1 text-[10px] text-[#bfb39d] hover:text-white"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -997,6 +1259,92 @@ export const SAREControlSuite: React.FC<SAREControlSuiteProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Complete All-16-Speakers Acoustic Info Matrix */}
+          <div className="glass-well rounded-xl p-3.5 lg:col-span-12">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="font-mono text-[11px] tracking-wider text-[#d9c7a4] uppercase">
+                All 16 Speakers — Live Acoustic &amp; Steering Telemetry (Seat {selectedSeat.id})
+              </span>
+              <span className="font-mono text-[10px] text-[#8f8370]">
+                Stereo upmix steering · 24 dB/oct LR4 crossover · 343 m/s
+              </span>
+            </div>
+            <div className="max-h-64 overflow-auto rounded-lg border border-white/10">
+              <table className="w-full min-w-[720px] text-left font-mono text-[10px]">
+                <thead className="sticky top-0 bg-[#121118] text-[#b4a78f]">
+                  <tr>
+                    <th className="px-2 py-1.5">Ch</th>
+                    <th className="px-2 py-1.5">Role / Steering</th>
+                    <th className="px-2 py-1.5">Live dB</th>
+                    <th className="px-2 py-1.5">Band</th>
+                    <th className="px-2 py-1.5">Dist</th>
+                    <th className="px-2 py-1.5">Delay</th>
+                    <th className="px-2 py-1.5">Az / El</th>
+                    <th className="px-2 py-1.5">Air LP</th>
+                    <th className="px-2 py-1.5">ITD / ILD</th>
+                    <th className="px-2 py-1.5">XO</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5 text-[#dfd3bc]">
+                  {state.speakers.map((spk) => {
+                    const ac = acousticMap.get(spk.id);
+                    const m = meterMap.get(spk.id);
+                    const roleNote =
+                      spk.id === 'FC'
+                        ? 'Center Mid Vocal Anchor'
+                        : spk.group === 'front'
+                          ? 'L/R Main (−Mid Sub)'
+                          : spk.id === 'SL1' || spk.id === 'SR1'
+                            ? 'Front-Side Transient'
+                            : spk.id === 'SL2' || spk.id === 'SR2'
+                              ? 'Mid-Side Allpass Amb'
+                              : spk.id === 'SL3' || spk.id === 'SR3'
+                                ? 'Rear-Side Warm Diff'
+                                : spk.group === 'rear'
+                                  ? 'Rear Diff (Vocal Dip)'
+                                  : spk.group === 'overhead'
+                                    ? 'Height Air Canopy'
+                                    : '3-Band Adaptive Bass';
+                    return (
+                      <tr
+                        key={spk.id}
+                        onClick={() => onChangeState((p) => ({ ...p, selectedSpeakerId: spk.id }))}
+                        className={`cursor-pointer ${
+                          spk.id === state.selectedSpeakerId
+                            ? 'bg-[#d4af65]/18'
+                            : !ac?.isAudible
+                              ? 'opacity-45'
+                              : 'hover:bg-white/[0.03]'
+                        }`}
+                      >
+                        <td className="px-2 py-1 font-bold text-[#eed091]">{spk.code}</td>
+                        <td className="px-2 py-1 text-[#cbbda4]">{roleNote}</td>
+                        <td className="px-2 py-1">
+                          {ac?.isAudible && m ? `${m.db.toFixed(1)}` : 'OFF'}
+                        </td>
+                        <td className="px-2 py-1 uppercase">
+                          {ac?.isAudible && m ? m.dominantBand : '—'}
+                        </td>
+                        <td className="px-2 py-1">{ac ? `${ac.distanceM.toFixed(2)}m` : '—'}</td>
+                        <td className="px-2 py-1">{ac ? `${ac.totalDelayMs.toFixed(1)}ms` : '—'}</td>
+                        <td className="px-2 py-1">
+                          {ac ? `${Math.round(ac.azimuthDeg)}° / ${Math.round(ac.elevationDeg)}°` : '—'}
+                        </td>
+                        <td className="px-2 py-1">
+                          {ac ? `${Math.round(ac.airAbsorptionHz)}Hz` : '—'}
+                        </td>
+                        <td className="px-2 py-1">
+                          {ac ? `${ac.itdMs.toFixed(2)}ms / ${ac.ildDb.toFixed(1)}dB` : '—'}
+                        </td>
+                        <td className="px-2 py-1">{spk.crossoverHz}Hz</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1231,9 +1579,14 @@ export const SAREControlSuite: React.FC<SAREControlSuiteProps> = ({
         </div>
       )}
 
-      {/* TAB 4: INTELLIGENT CALIBRATION & DIAGNOSTIC TESTS */}
+      {/* TAB 4: INTELLIGENT CALIBRATION, PERSONAL A/B WIZARD & DIAGNOSTIC TESTS */}
       {tab === 'calibration' && (
         <div className="mt-4 space-y-4">
+          <PersonalCalibrationWizard
+            state={state}
+            isPlaying={isPlaying}
+            onChangeState={onChangeState}
+          />
           <div className="glass-well rounded-xl p-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>

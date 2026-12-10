@@ -1,5 +1,6 @@
 import {
   CalibrationReport,
+  ChannelEQBand,
   ComputedSpeakerAcoustics,
   HallConfig,
   ListeningModeId,
@@ -14,6 +15,37 @@ import {
   VirtualSpeaker,
   WallMaterialId,
 } from '../types/sare';
+
+export const DEFAULT_CHANNEL_EQ_BANDS: readonly ChannelEQBand[] = [
+  { freqHz: 90, gainDb: 0, q: 0.9 },
+  { freqHz: 320, gainDb: 0, q: 1.1 },
+  { freqHz: 2400, gainDb: 0, q: 1.1 },
+  { freqHz: 9500, gainDb: 0, q: 0.85 },
+];
+
+export function createDefaultChannelEqBands(): [
+  ChannelEQBand,
+  ChannelEQBand,
+  ChannelEQBand,
+  ChannelEQBand,
+] {
+  return DEFAULT_CHANNEL_EQ_BANDS.map((b) => ({ ...b })) as [
+    ChannelEQBand,
+    ChannelEQBand,
+    ChannelEQBand,
+    ChannelEQBand,
+  ];
+}
+
+export function hasChannelPrecisionFx(spk: VirtualSpeaker): boolean {
+  return Boolean(
+    spk.hpfEnabled ||
+      spk.lpfEnabled ||
+      spk.eqEnabled ||
+      spk.compEnabled ||
+      spk.satEnabled
+  );
+}
 
 export interface WallMaterialSpec {
   id: WallMaterialId;
@@ -755,6 +787,16 @@ export function createInitialSAREState(): SAREState {
     subwooferCrossoverHz: mode.subwooferCrossoverHz,
     lfeGainDb: mode.lfeGainDb,
     upmixWidth: mode.upmixWidth,
+    headYawDeg: 0,
+    headPitchDeg: 0,
+    externalization: 72,
+    vocalStability: 78,
+    bassSubGainDb: 1.5,
+    bassImpactGainDb: 2.0,
+    bassPunchGainDb: 1.0,
+    bassHarmonicDrive: 22,
+    allowCreativeEcho: false,
+    customBrirName: null,
   };
 }
 
@@ -780,13 +822,24 @@ export function computeSpeakerAcoustics(
   // Reference nominal cinema throw distance (used to normalize inverse-distance curve)
   const refDist = Math.max(3.5, Math.hypot(hall.widthM * 0.32, hall.lengthM * 0.42));
 
-  const audibleCount = speakers.filter(
+  const audibleSpeakers = speakers.filter(
     (s) => s.power && !s.mute && (!anySolo || s.solo)
-  ).length;
+  );
 
-  // Automatic headroom compensation prevents clipping as up to 16 channels sum
+  // Energy-weighted headroom compensation: front L/C/R carry correlated direct energy,
+  // while side/rear/overhead carry attenuated decorrelated Side (L-R) ambience.
+  // Prevents the previous -9.7 dB loudness drop vs Raw Bypass while keeping safe headroom
+  // ahead of the post-SARE 5 ms look-ahead peak limiter.
+  let weightedSum = 0;
+  for (const s of audibleSpeakers) {
+    if (s.group === 'front') weightedSum += 0.42;
+    else if (s.group === 'lfe') weightedSum += 0.22;
+    else weightedSum += 0.08;
+  }
   const headroomLin =
-    autoHeadroom && audibleCount > 0 ? 1 / Math.sqrt(Math.max(1, audibleCount * 0.58)) : 0.72;
+    autoHeadroom && audibleSpeakers.length > 0
+      ? Math.min(1.0, 1 / Math.sqrt(Math.max(1.0, weightedSum)))
+      : 0.92;
   const masterLin = dbToLin(masterTrimDb);
 
   const hw = hall.widthM / 2;
